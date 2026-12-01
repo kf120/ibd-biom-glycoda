@@ -2,11 +2,11 @@
 
 Compositional analysis of IgG N-glycans in newly diagnosed, treatment-naive inflammatory bowel disease (IBD) across four cohorts (UK, US, Italy, Netherlands). The code asks which glycan differences are reproducible when the glycome is analyzed as a composition, and how well, and for whom, that signal transports to a cohort held out from training.
 
-This repository contains code for multiple versions of the manuscript. To reproduce results from a specific version, check out the corresponding tag.
+This repository contains code for multiple versions of the manuscript. To reproduce results from a specific version, check out the corresponding tag or branch.
 
-| Version            | Tag                  | Description                                       |
+| Version            | Tag or branch        | Description                                       |
 |--------------------|----------------------|---------------------------------------------------|
-| medRxiv preprint   | `v1.0-preprint`      | Code accompanying the medRxiv preprint (DOI: 10.64898/2026.04.10.26349930) |
+| medRxiv preprint   | `v1.0-preprint` tag, `main` branch | Code accompanying the medRxiv preprint (DOI: 10.64898/2026.04.10.26349930); `main` matches the tag apart from its README and is not updated |
 | Revision (current) | `dev` branch         | Active development for journal peer-review        |
 
 ## Reproducibility (with uv)
@@ -27,7 +27,7 @@ Then start Jupyter (or VS Code notebooks) inside the synced environment.
 - Datasets can be shared upon reasonable request.
 - Notebook path handling is centralized in `notebooks/config_paths_ipynb.py`.
 - Shared directory constants are defined in `ibd_biom_glycoda/config.py`.
-- Figures are written to `figures/`: `main/` holds the manuscript figures and Table 1, and `supplement/` the per-analysis figures. Every notebook styles and saves figures through `ibd_biom_glycoda.plotting.publication` (`rcparams_publication`, `FIGURE_WIDTH`, `save_publication_figure`), which holds the target journal's specification (Cell Systems: 85/114/174 mm columns, Arial 6-8 pt, embedded fonts). Figures are saved as vector PDF; main figures also as 1,000-dpi TIFF. PNG files are previews only and are not committed. Legends that would cover data are moved to the right of their panel when the figure is saved.
+- Figures are written to `figures/`: `main/` holds Figures 1–6 and `supplemental/` Figures S1–S11. Notebook 07 also writes Tables 1 and S1–S6 and the Data S1–S3 spreadsheets there; these are not committed. Working figures drawn by the analysis notebooks go to `supplement/`, which is not committed either. Every notebook styles and saves figures through `ibd_biom_glycoda.plotting.publication` (`rcparams_publication`, `FIGURE_WIDTH`, `save_publication_figure`), which holds the target journal's specification (Cell Systems: 85/114/174 mm columns, Arial 6-8 pt, embedded fonts). Figures are saved as vector PDF; main figures also as 1,000-dpi TIFF. PNG files are previews only and are not committed. Legends that would cover data are moved to the right of their panel when the figure is saved.
 - Tables behind every figure are written to `outputs/` (not committed; it holds participant-level data).
 
 ### 3) Notebooks
