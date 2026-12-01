@@ -2,6 +2,10 @@
 
 This repository contains the analysis code and notebooks used to generate the study results in the medRxiv preprint "**A Multi-Cohort Study of Immunoglobulin G Glycans in Newly Diagnosed Inflammatory Bowel Disease Patients Reveals Accelerated Biological Aging**" (https://doi.org/10.64898/2026.04.10.26349930)
 
+## Versions
+
+The `main` branch holds the code for the preprint and is not updated with later analyses; apart from this README, it matches the tag `v1.0-preprint`. The revised analysis, prepared for journal peer review, is on the [`dev` branch](https://github.com/kf120/ibd-biom-glycoda/tree/dev).
+
 ## Reproducibility (with uv)
 
 ### 1) Environment setup
