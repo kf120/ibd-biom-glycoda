@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Known-answer tests for the conventions inside ``compute_scoring_metrics``.
 
 These conventions are choices, not derivations, and every one of them is
@@ -29,38 +28,41 @@ class TestZeroDenominatorConventions:
         y_proba = np.array([0.1, 0.2, 0.3, 0.4])  # every prediction below 0.5
 
         result = compute_scoring_metrics(
-            y_true, y_proba, metrics=['Precision', 'Sensitivity', 'Specificity']
+            y_true, y_proba, metrics=["Precision", "Sensitivity", "Specificity"]
         )
 
-        assert result['Precision'] == 0.0        # tp / (tp + fp) with tp = fp = 0
-        assert result['Sensitivity'] == 0.0      # tp / (tp + fn) = 0 / 2
-        assert result['Specificity'] == 1.0      # tn / (tn + fp) = 2 / 2
+        assert result["Precision"] == 0.0  # tp / (tp + fp) with tp = fp = 0
+        assert result["Sensitivity"] == 0.0  # tp / (tp + fn) = 0 / 2
+        assert result["Specificity"] == 1.0  # tn / (tn + fp) = 2 / 2
 
     def test_sensitivity_is_zero_when_there_are_no_positive_cases(self):
         y_true = np.array([0, 0, 0, 0])
         y_proba = np.array([0.1, 0.6, 0.2, 0.9])
 
-        result = compute_scoring_metrics(y_true, y_proba, metrics=['Sensitivity', 'FNR'])
+        result = compute_scoring_metrics(
+            y_true, y_proba, metrics=["Sensitivity", "FNR"]
+        )
 
-        assert result['Sensitivity'] == 0.0
-        assert result['FNR'] == 0.0
+        assert result["Sensitivity"] == 0.0
+        assert result["FNR"] == 0.0
 
     def test_hand_computed_confusion_metrics(self):
         #                    below   above   above   below
-        y_true = np.array([0,      0,      1,      1])
-        y_proba = np.array([0.10,  0.90,   0.80,   0.20])
+        y_true = np.array([0, 0, 1, 1])
+        y_proba = np.array([0.10, 0.90, 0.80, 0.20])
         # tp = 1, fp = 1, tn = 1, fn = 1
         result = compute_scoring_metrics(
-            y_true, y_proba,
-            metrics=['Sensitivity', 'Specificity', 'Precision', 'FPR', 'FNR', 'MCR'],
+            y_true,
+            y_proba,
+            metrics=["Sensitivity", "Specificity", "Precision", "FPR", "FNR", "MCR"],
         )
 
-        assert result['Sensitivity'] == pytest.approx(0.5)
-        assert result['Specificity'] == pytest.approx(0.5)
-        assert result['Precision'] == pytest.approx(0.5)
-        assert result['FPR'] == pytest.approx(0.5)
-        assert result['FNR'] == pytest.approx(0.5)
-        assert result['MCR'] == pytest.approx(0.5)
+        assert result["Sensitivity"] == pytest.approx(0.5)
+        assert result["Specificity"] == pytest.approx(0.5)
+        assert result["Precision"] == pytest.approx(0.5)
+        assert result["FPR"] == pytest.approx(0.5)
+        assert result["FNR"] == pytest.approx(0.5)
+        assert result["MCR"] == pytest.approx(0.5)
 
 
 class TestThresholdBoundary:
@@ -69,10 +71,12 @@ class TestThresholdBoundary:
         y_true = np.array([1, 1, 0, 0])
         y_proba = np.array([0.5, 0.5, 0.5, 0.5])
 
-        result = compute_scoring_metrics(y_true, y_proba, metrics=['Sensitivity', 'Specificity'])
+        result = compute_scoring_metrics(
+            y_true, y_proba, metrics=["Sensitivity", "Specificity"]
+        )
 
-        assert result['Sensitivity'] == 0.0
-        assert result['Specificity'] == 1.0
+        assert result["Sensitivity"] == 0.0
+        assert result["Specificity"] == 1.0
 
 
 class TestBrierScale:
@@ -89,9 +93,9 @@ class TestBrierScale:
         y_proba = np.array([0.8, 0.3])
         expected = ((1 - 0.8) ** 2 + (0 - 0.3) ** 2) / 2
 
-        result = compute_scoring_metrics(y_true, y_proba, metrics=['Brier'])
+        result = compute_scoring_metrics(y_true, y_proba, metrics=["Brier"])
 
-        assert result['Brier'] == pytest.approx(expected)
+        assert result["Brier"] == pytest.approx(expected)
 
     def test_multiclass_branch_is_the_summed_form_and_is_twice_the_binary_value(self):
         y_true = np.array([1, 0])
@@ -100,30 +104,32 @@ class TestBrierScale:
         y_proba_2col = np.array([[0.2, 0.8], [0.7, 0.3]])
         y_proba_3col = np.column_stack([y_proba_2col, np.zeros(2)])
 
-        binary = compute_scoring_metrics(y_true, y_proba_2col, metrics=['Brier'])
+        binary = compute_scoring_metrics(y_true, y_proba_2col, metrics=["Brier"])
         multiclass = compute_scoring_metrics(
-            y_true, y_proba_3col, metrics=['Brier'], model_classes=[0, 1, 2]
+            y_true, y_proba_3col, metrics=["Brier"], model_classes=[0, 1, 2]
         )
 
-        assert multiclass['Brier'] == pytest.approx(2 * binary['Brier'])
+        assert multiclass["Brier"] == pytest.approx(2 * binary["Brier"])
 
 
 class TestIsLowerBetter:
-    @pytest.mark.parametrize("metric", ['LogLoss', 'Brier', 'FPR', 'FNR', 'MCR'])
+    @pytest.mark.parametrize("metric", ["LogLoss", "Brier", "FPR", "FNR", "MCR"])
     def test_loss_like_metrics_are_lower_better(self, metric):
         assert is_lower_better(metric)
 
-    @pytest.mark.parametrize("metric", ['AUROC', 'AUPRC', 'Sensitivity', 'Specificity', 'MCC', 'BAcc'])
+    @pytest.mark.parametrize(
+        "metric", ["AUROC", "AUPRC", "Sensitivity", "Specificity", "MCC", "BAcc"]
+    )
     def test_performance_metrics_are_higher_better(self, metric):
         assert not is_lower_better(metric)
 
     @pytest.mark.parametrize(
         "metric",
         [
-            'Calibration Slope',
-            'Calibration Intercept',
-            'CalibrationSlope',
-            'CalibrationIntercept',
+            "Calibration Slope",
+            "Calibration Intercept",
+            "CalibrationSlope",
+            "CalibrationIntercept",
         ],
     )
     def test_calibration_targets_are_not_classified_as_lower_better(self, metric):
@@ -135,14 +141,11 @@ class TestIsLowerBetter:
         """
         assert not is_lower_better(metric)
 
-    def test_model_based_c_statistic_is_not_classified_as_lower_better(self):
-        assert not is_lower_better('ModelBasedAUROC')
-
     def test_npv_is_not_classified_as_lower_better(self):
-        assert not is_lower_better('NPV')
+        assert not is_lower_better("NPV")
 
 
-class TestRequestedMetricsAreHonoured:
+class TestRequestedMetricsAreHonored:
     def test_every_advertised_metric_is_computable_on_a_minimal_binary_input(self):
         rng = np.random.default_rng(0)
         y_true = rng.integers(0, 2, size=60)
@@ -160,5 +163,89 @@ class TestRequestedMetricsAreHonoured:
 
         result = compute_scoring_metrics(y_true, y_proba, metrics=None)
 
-        for removed in ('ECE', 'Reliability', 'Resolution', 'Uncertainty', 'Resolution Ratio'):
+        for removed in (
+            "ECE",
+            "Reliability",
+            "Resolution",
+            "Uncertainty",
+            "Resolution Ratio",
+        ):
             assert removed not in result
+
+
+class TestParticipantPathsShareConventions:
+    """The participant-level evaluation paths agree on ties and non-estimability.
+
+    ``score_binary_metrics`` (point estimates), the bootstrap replicate kernel,
+    and the error-analysis table each classify with ``p > threshold`` and
+    return NaN for a predictive value whose denominator is empty. The legacy
+    fold-level ``compute_scoring_metrics`` keeps its 0.0 convention
+    (``TestZeroDenominatorConventions``) and is not one of these paths.
+    """
+
+    METRICS = ("Sensitivity", "Specificity", "FNR", "FPR", "Precision", "NPV")
+
+    @staticmethod
+    def _paths(outcomes, probabilities, threshold):
+        import pandas as pd
+
+        from ibd_biom_glycoda.evaluation.bootstrap_scoring import (
+            score_weighted_binary_metrics,
+        )
+        from ibd_biom_glycoda.evaluation.error_analysis import _classification_columns
+        from ibd_biom_glycoda.evaluation.participant_predictions import (
+            score_binary_metrics,
+        )
+
+        point = score_binary_metrics(
+            outcomes,
+            probabilities,
+            TestParticipantPathsShareConventions.METRICS,
+            threshold,
+        )
+        kernel = {
+            metric: float(values[0])
+            for metric, values in score_weighted_binary_metrics(
+                outcomes,
+                probabilities,
+                np.ones((1, len(outcomes))),
+                TestParticipantPathsShareConventions.METRICS,
+                threshold,
+            ).items()
+        }
+        errors = pd.Series(
+            _classification_columns(
+                probabilities, outcomes, np.full(len(outcomes), threshold)
+            )["error_type"]
+        )
+        return point, kernel, errors
+
+    @pytest.mark.parametrize("threshold", [0.15, 0.3, 0.5, 0.7])
+    def test_ties_at_the_threshold_agree_across_paths(self, threshold):
+        outcomes = np.array([1, 1, 1, 0, 0, 0, 1, 0])
+        probabilities = np.array([0.15, 0.3, 0.5, 0.15, 0.3, 0.5, 0.9, 0.7])
+
+        point, kernel, errors = self._paths(outcomes, probabilities, threshold)
+
+        assert point == pytest.approx(kernel, nan_ok=True)
+        cases = outcomes == 1
+        assert point["FNR"] == pytest.approx(errors[cases].eq("FN").mean())
+        assert point["FPR"] == pytest.approx(errors[~cases].eq("FP").mean())
+        # A score exactly at the threshold is never a predicted case.
+        assert not errors[probabilities == threshold].isin(["TP", "FP"]).any()
+
+    @pytest.mark.parametrize(
+        "probabilities, undefined",
+        [
+            (np.array([0.1, 0.2, 0.3, 0.4]), "Precision"),
+            (np.array([0.6, 0.7, 0.8, 0.9]), "NPV"),
+        ],
+    )
+    def test_empty_predictive_value_denominators_are_nan_on_every_path(
+        self, probabilities, undefined
+    ):
+        outcomes = np.array([0, 1, 0, 1])
+
+        point, kernel, _ = self._paths(outcomes, probabilities, 0.5)
+
+        assert np.isnan(point[undefined]) and np.isnan(kernel[undefined])

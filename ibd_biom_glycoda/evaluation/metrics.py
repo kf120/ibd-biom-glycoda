@@ -1,20 +1,24 @@
-# -*- coding: utf-8 -*-
 """
 @author: Konstantinos Flevaris
 """
+
 import logging
-import warnings
 
 import numpy as np
 from scipy.optimize import brentq
 from scipy.special import expit
-from scipy.stats import t, sem
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score, average_precision_score, log_loss, brier_score_loss, matthews_corrcoef, balanced_accuracy_score
+from sklearn.metrics import (
+    average_precision_score,
+    balanced_accuracy_score,
+    brier_score_loss,
+    log_loss,
+    matthews_corrcoef,
+    roc_auc_score,
+)
 from sklearn.preprocessing import label_binarize
 
 logger = logging.getLogger(__name__)
+
 
 def compute_ovr_metrics(y_true, y_pred, n_classes):
     """Compute one-versus-rest threshold metrics for each observed class.
@@ -42,31 +46,34 @@ def compute_ovr_metrics(y_true, y_pred, n_classes):
     for cls in present:
         true_bin = (y_true == cls).astype(int)
         pred_bin = (y_pred == cls).astype(int)
-        
+
         tp = np.sum((true_bin == 1) & (pred_bin == 1))
         tn = np.sum((true_bin == 0) & (pred_bin == 0))
         fp = np.sum((true_bin == 0) & (pred_bin == 1))
         fn = np.sum((true_bin == 1) & (pred_bin == 0))
-        
+
         recall = tp / (tp + fn) if (tp + fn) > 0 else 0
         precision = tp / (tp + fp) if (tp + fp) > 0 else 0
         tnr = tn / (tn + fp) if (tn + fp) > 0 else 0
         fpr = fp / (fp + tn) if (fp + tn) > 0 else 0
         fnr = fn / (fn + tp) if (fn + tp) > 0 else 0
         mcr = (fp + fn) / len(true_bin)
-        mcc = matthews_corrcoef(true_bin, pred_bin) if len(np.unique(pred_bin)) > 1 else 0
-        
+        mcc = (
+            matthews_corrcoef(true_bin, pred_bin) if len(np.unique(pred_bin)) > 1 else 0
+        )
+
         per_class_metrics[cls] = {
-            'Recall (TPR)': recall,
-            'Precision': precision,
-            'TNR (Specificity)': tnr,
-            'FPR (1 - Specificity)': fpr,
-            'FNR (1 - TPR)': fnr,
-            'MCR': mcr,
-            'MCC': mcc
-            }
-    
+            "Recall (TPR)": recall,
+            "Precision": precision,
+            "TNR (Specificity)": tnr,
+            "FPR (1 - Specificity)": fpr,
+            "FNR (1 - TPR)": fnr,
+            "MCR": mcr,
+            "MCC": mcc,
+        }
+
     return per_class_metrics
+
 
 def compute_macro_avg_metrics(y_true, y_pred, n_classes):
     """Compute macro-averaged one-versus-rest metrics for multiclass tasks.
@@ -97,18 +104,29 @@ def compute_macro_avg_metrics(y_true, y_pred, n_classes):
     macro_metrics = {key: metrics_sum[key] / n_present for key in metrics_sum}
     return macro_metrics
 
+
 THRESHOLD_METRIC_NAMES = frozenset(
-    {'MCC', 'BAcc', 'Sensitivity', 'Precision', 'Specificity', 'NPV', 'FPR', 'FNR', 'MCR'}
+    {
+        "MCC",
+        "BAcc",
+        "Sensitivity",
+        "Precision",
+        "Specificity",
+        "NPV",
+        "FPR",
+        "FNR",
+        "MCR",
+    }
 )
 
-# Calibration and the model-based c-statistic are binary-only quantities: both
-# are defined on a single predicted probability per participant. The multiclass
-# branch returns NaN for them rather than inventing a macro-average.
-CALIBRATION_METRIC_NAMES = frozenset({'CalibrationIntercept', 'CalibrationSlope'})
-BINARY_ONLY_METRIC_NAMES = CALIBRATION_METRIC_NAMES | frozenset({'ModelBasedAUROC'})
+# Calibration is a binary-only quantity: it is defined on a single predicted
+# probability per participant. The multiclass branch returns NaN for it rather
+# than inventing a macro-average.
+CALIBRATION_METRIC_NAMES = frozenset({"CalibrationIntercept", "CalibrationSlope"})
+BINARY_ONLY_METRIC_NAMES = CALIBRATION_METRIC_NAMES
 
 ALL_METRIC_NAMES = (
-    frozenset({'AUROC', 'AUPRC', 'LogLoss', 'Brier'})
+    frozenset({"AUROC", "AUPRC", "LogLoss", "Brier"})
     | THRESHOLD_METRIC_NAMES
     | BINARY_ONLY_METRIC_NAMES
 )
@@ -117,11 +135,7 @@ ALL_METRIC_NAMES = (
 # number can be read without the sample it came from. They are summed, not
 # averaged, when fold results are combined, so they are named separately from the
 # scoring metrics and are returned regardless of the requested ``metrics`` subset.
-SUPPORT_KEYS = ('n', 'n_cases', 'n_controls')
-
-# 1.0 when the slice had both outcome classes and its metrics were computed,
-# 0.0 when the metrics are NaN because the slice was not estimable.
-ESTIMABLE_KEY = 'estimable'
+SUPPORT_KEYS = ("n", "n_cases", "n_controls")
 
 # Case fraction is deliberately NOT stored beside the support counts. Fold
 # aggregation sums counts and averages metrics, and the mean of per-fold case
@@ -129,43 +143,67 @@ ESTIMABLE_KEY = 'estimable'
 # the same size. Derive it from the summed ``n_cases`` and ``n`` instead, which
 # is what ``case_fraction`` below does.
 
-LOWER_IS_BETTER_KEYWORDS = frozenset({
-    'logloss', 'loss', 'brier', 'mce', 'mcr', 'fpr', 'fnr',
-    'error', 'nll', 'rmse', 'mae', 'mse', 'misclassification'
-})
+LOWER_IS_BETTER_KEYWORDS = frozenset(
+    {
+        "logloss",
+        "loss",
+        "brier",
+        "mce",
+        "mcr",
+        "fpr",
+        "fnr",
+        "error",
+        "nll",
+        "rmse",
+        "mae",
+        "mse",
+        "misclassification",
+    }
+)
 
 # Metrics whose ideal is a target value rather than a direction. A calibration
 # slope of 1.4 is as poor as one of 0.6, so "worst" for these means "furthest
 # from the target", not "smallest". ``is_lower_better`` cannot express that, and
 # silently reports False for them, which would rank an over-shrunk model best.
 TARGET_VALUED_METRICS = {
-    'CalibrationSlope': 1.0,
-    'Calibration Slope': 1.0,
-    'CalibrationIntercept': 0.0,
-    'Calibration Intercept': 0.0,
+    "CalibrationSlope": 1.0,
+    "Calibration Slope": 1.0,
+    "CalibrationIntercept": 0.0,
+    "Calibration Intercept": 0.0,
+    "ResidualAgeEffect": 0.0,
+    "ResidualFemaleEffect": 0.0,
 }
+
+# Lower-is-better metrics whose names match no keyword above: a high mean score
+# among controls means more false alarms, and a negative likelihood ratio near
+# zero means a negative result rules out the outcome.
+LOWER_IS_BETTER_METRICS = frozenset({"MeanScoreControls", "NegativeLikelihoodRatio"})
+
+# Ranked by magnitude alone: a covariate AUROC gap of -0.05 is as far from no gap
+# as one of +0.05. Kept apart from TARGET_VALUED_METRICS, which also sets the
+# reference line in the assessment plots.
+MAGNITUDE_RANKED_METRICS = frozenset({"CovariateAUROCGap"})
 
 # Minimum support below which a subgroup estimate is flagged rather than read as
 # evidence. Pre-specified in the analysis plan; not tuned to observed results.
 MIN_CASES_FOR_SUPPORT = 20
 MIN_CONTROLS_FOR_SUPPORT = 20
 
-SUPPORT_FLAG_OK = 'OK'
-SUPPORT_FLAG_LOW = 'LOW SUPPORT'
-SUPPORT_FLAG_NOT_ESTIMABLE = 'NOT ESTIMABLE'
+SUPPORT_FLAG_OK = "OK"
+SUPPORT_FLAG_LOW = "LOW SUPPORT"
+SUPPORT_FLAG_NOT_ESTIMABLE = "NOT ESTIMABLE"
 
 
 def is_lower_better(metric_name):
     """Return True if lower values of ``metric_name`` indicate better performance.
 
-    Shared by the generalization-gap plots and the LOCO worst-cohort summary so
-    new metrics get a consistent direction in both.
-
     Target-valued metrics such as the calibration slope have no direction, so
-    this returns False for them. Callers that rank cohorts or subgroups should
-    use :func:`metric_distance_from_ideal`, which handles both cases.
+    this returns False for them. Callers that rank estimates should use
+    :func:`metric_distance_from_ideal`, which handles both cases.
     """
-    name_norm = metric_name.lower().replace('_', ' ')
+    if metric_name in LOWER_IS_BETTER_METRICS:
+        return True
+    name_norm = metric_name.lower().replace("_", " ")
     return any(keyword in name_norm for keyword in LOWER_IS_BETTER_KEYWORDS)
 
 
@@ -177,9 +215,9 @@ def is_target_valued(metric_name):
 def metric_distance_from_ideal(metric_name, value):
     """Return a loss-like score for ``value``, where larger always means worse.
 
-    This is the ranking key that works for all three metric shapes: higher-is-
-    better, lower-is-better, and target-valued. Ranking a calibration slope with
-    ``is_lower_better`` alone would place 0.5 above 1.0.
+    This is the ranking key that works for every metric shape: higher-is-
+    better, lower-is-better, target-valued, and magnitude-ranked. Ranking a
+    calibration slope with ``is_lower_better`` alone would place 0.5 above 1.0.
 
     Parameters
     ----------
@@ -198,6 +236,8 @@ def metric_distance_from_ideal(metric_name, value):
         return np.nan
     if is_target_valued(metric_name):
         return abs(value - TARGET_VALUED_METRICS[metric_name])
+    if metric_name in MAGNITUDE_RANKED_METRICS:
+        return abs(value)
     return value if is_lower_better(metric_name) else -value
 
 
@@ -218,10 +258,12 @@ def compute_support(y_true):
     """
     y = np.asarray(y_true)
     if np.unique(y).size > 2:
-        logger.debug("Case/control support undefined for %d label values.", np.unique(y).size)
-        return {'n': int(y.size), 'n_cases': np.nan, 'n_controls': np.nan}
+        logger.debug(
+            "Case/control support undefined for %d label values.", np.unique(y).size
+        )
+        return {"n": int(y.size), "n_cases": np.nan, "n_controls": np.nan}
     n_cases = int(np.sum(y == 1))
-    return {'n': int(y.size), 'n_cases': n_cases, 'n_controls': int(y.size) - n_cases}
+    return {"n": int(y.size), "n_cases": n_cases, "n_controls": int(y.size) - n_cases}
 
 
 def case_fraction(support):
@@ -230,10 +272,10 @@ def case_fraction(support):
     Derived on demand rather than stored, so that it stays correct after fold
     aggregation sums the counts.
     """
-    n = support.get('n', 0)
+    n = support.get("n", 0)
     if not n:
         return np.nan
-    return support['n_cases'] / n
+    return support["n_cases"] / n
 
 
 def support_flag(
@@ -261,8 +303,8 @@ def support_flag(
     str
         One of ``NOT ESTIMABLE``, ``LOW SUPPORT``, or ``OK``.
     """
-    n_cases = support.get('n_cases', 0)
-    n_controls = support.get('n_controls', 0)
+    n_cases = support.get("n_cases", 0)
+    n_controls = support.get("n_controls", 0)
     if n_cases == 0 or n_controls == 0:
         return SUPPORT_FLAG_NOT_ESTIMABLE
     if n_cases < min_cases or n_controls < min_controls:
@@ -310,7 +352,7 @@ def _is_separated(y_true, linear_predictor):
 
     With a single predictor, separation is exactly a threshold test: if no case
     sits on the control side of the boundary, the maximum-likelihood slope is
-    unbounded and any finite number a solver returns is an artefact of where it
+    unbounded and any finite number a solver returns is an artifact of where it
     stopped. Checking the data directly makes this independent of solver
     tolerances, which is why it is preferred to reading a convergence flag.
 
@@ -355,10 +397,12 @@ def compute_calibration_intercept(y_true, y_pred_proba, epsilon=PROBABILITY_EPSI
         contains only one outcome class, in which case the maximum-likelihood
         estimate is unbounded.
     """
-    _validate_binary_labels(y_true, 'Calibration intercept')
+    _validate_binary_labels(y_true, "Calibration intercept")
     y = np.asarray(y_true, dtype=float)
     if y.size == 0 or not _has_both_outcome_classes(y):
-        logger.debug("Calibration intercept not estimable: fewer than two outcome classes.")
+        logger.debug(
+            "Calibration intercept not estimable: fewer than two outcome classes."
+        )
         return np.nan
 
     offset = _prediction_logit(y_pred_proba, epsilon=epsilon)
@@ -377,12 +421,14 @@ def compute_calibration_intercept(y_true, y_pred_proba, epsilon=PROBABILITY_EPSI
             return float(brentq(score, -bound, bound, xtol=1e-10))
         bound *= 2.0
 
-    logger.debug("Calibration intercept not estimable: no sign change within +/-64 logits.")
+    logger.debug(
+        "Calibration intercept not estimable: no sign change within +/-64 logits."
+    )
     return np.nan
 
 
 def compute_calibration_slope(y_true, y_pred_proba, epsilon=PROBABILITY_EPSILON):
-    """Compute the calibration slope from an unpenalised logistic calibration model.
+    """Compute the calibration slope from an unpenalized logistic calibration model.
 
     Fits ``logit(P(y=1)) = a + b * logit(p)`` and returns ``b``. A slope below 1
     means predictions are too extreme, the usual fingerprint of overfitting; above
@@ -405,7 +451,7 @@ def compute_calibration_slope(y_true, y_pred_proba, epsilon=PROBABILITY_EPSILON)
         classes are separated by the predictions, which leaves the
         maximum-likelihood slope unbounded.
     """
-    _validate_binary_labels(y_true, 'Calibration slope')
+    _validate_binary_labels(y_true, "Calibration slope")
     y = np.asarray(y_true)
     if y.size == 0 or not _has_both_outcome_classes(y):
         logger.debug("Calibration slope not estimable: fewer than two outcome classes.")
@@ -419,90 +465,403 @@ def compute_calibration_slope(y_true, y_pred_proba, epsilon=PROBABILITY_EPSILON)
         logger.debug("Calibration slope not estimable: outcome classes are separated.")
         return np.nan
 
-    model = LogisticRegression(penalty=None, solver='lbfgs', max_iter=1000)
-    with warnings.catch_warnings():
-        # Secondary net for any remaining ill-conditioned fit: report it as not
-        # estimable rather than returning whichever value lbfgs stopped at.
-        warnings.simplefilter('error', ConvergenceWarning)
-        try:
-            model.fit(lp.reshape(-1, 1), y)
-        except ConvergenceWarning:
-            logger.debug("Calibration slope not estimable: logistic fit did not converge.")
-            return np.nan
-
-    return float(model.coef_[0][0])
+    slope = weighted_calibration_slopes(y, lp, np.ones((1, y.size)))[0]
+    if np.isnan(slope):
+        logger.debug("Calibration slope not estimable: logistic fit did not converge.")
+    return float(slope)
 
 
-def compute_model_based_c_statistic(y_pred_proba):
-    """Compute the c-statistic expected under the model's own predicted risks.
+def compute_calibration_line(y_true, y_pred_proba, epsilon=PROBABILITY_EPSILON):
+    """Fit the two-parameter logistic calibration model and return both coefficients.
 
-    This is the discrimination a perfectly calibrated model would achieve in a
-    population with this distribution of predicted probabilities, computed from
-    the predictions alone without using the observed outcomes. Comparing it with
-    the observed AUROC separates two explanations for a low value in a held-out
-    cohort: a narrow spread of predicted risks means the cohort is intrinsically
-    hard to separate (case-mix), whereas an observed AUROC well below the
-    model-based value means the coefficients did not transport.
-
-    Each ordered pair of distinct participants ``(i, j)`` is weighted by the
-    probability that ``i`` is a case and ``j`` a control, ``p_i * (1 - p_j)``, and
-    contributes 1 when ``p_i > p_j`` and 0.5 when the two predictions are tied.
-
-    Implemented in ``O(n log n)`` by sorting once and walking tie blocks, since a
-    pairwise form would be quadratic in the cohort size.
-
-    Parameters
-    ----------
-    y_pred_proba : array-like
-        Predicted probability of the case class, one per participant.
+    Fits ``logit(P(y=1)) = a + b * logit(p)`` by unpenalized maximum
+    likelihood, the same fit whose ``b`` :func:`compute_calibration_slope`
+    reports. The intercept ``a`` belongs to this joint fit and differs from
+    :func:`compute_calibration_intercept`, which holds the slope at 1.
 
     Returns
     -------
-    float
-        Model-based c-statistic. NaN when fewer than two participants are
-        supplied, or when every prediction is 0 or every prediction is 1, which
-        leaves no case-control pair any weight.
-
-    References
-    ----------
-    van Klaveren D, Gonen M, Steyerberg EW, Vergouwe Y. A new concordance
-    measure for risk prediction models in external validation settings.
-    Stat Med. 2016;35(23):4136-4152.
+    tuple of float
+        ``(a, b)``; both NaN under the conditions that make
+        :func:`compute_calibration_slope` NaN.
     """
-    p = np.asarray(y_pred_proba, dtype=float).ravel()
-    if p.size < 2:
-        logger.debug("Model-based c-statistic not estimable: fewer than two predictions.")
-        return np.nan
-    if np.any(np.isnan(p)):
-        logger.debug("Model-based c-statistic not estimable: predictions contain NaN.")
-        return np.nan
+    _validate_binary_labels(y_true, "Calibration line")
+    y = np.asarray(y_true, dtype=float)
+    if y.size == 0 or not _has_both_outcome_classes(y):
+        return np.nan, np.nan
+    lp = _prediction_logit(y_pred_proba, epsilon=epsilon)
+    intercept, slope = _fit_calibration_lines(
+        y, lp, np.ones((1, y.size)), (0.0, 1.0), 100, 1e-10
+    )[0]
+    return float(intercept), float(slope)
 
-    order = np.argsort(p, kind='mergesort')
-    p_sorted = p[order]
-    case_w = p_sorted                # weight of being a case
-    control_w = 1.0 - p_sorted       # weight of being a control
 
-    total_control_w = control_w.sum()
-    # Denominator excludes self-pairs: a pair needs two distinct participants.
-    denominator = float(np.sum(case_w * (total_control_w - control_w)))
-    if denominator <= 0.0:
-        logger.debug("Model-based c-statistic not estimable: no case-control pair carries weight.")
-        return np.nan
+def _replicate_estimability(y, lp, weights):
+    """Return (both classes, separated, constant) masks for each weight row."""
+    drawn = weights > 0
+    is_case = drawn & (y == 1)
+    is_control = drawn & (y == 0)
+    both = is_case.any(axis=1) & is_control.any(axis=1)
+    control_max = np.where(is_control, lp, -np.inf).max(axis=1)
+    control_min = np.where(is_control, lp, np.inf).min(axis=1)
+    case_max = np.where(is_case, lp, -np.inf).max(axis=1)
+    case_min = np.where(is_case, lp, np.inf).min(axis=1)
+    separated = (control_max <= case_min) | (case_max <= control_min)
+    # Same tolerance as np.allclose(lp, lp[first drawn participant]).
+    reference = lp[np.argmax(drawn, axis=1)]
+    spread = np.where(drawn, np.abs(lp - reference[:, None]), 0.0).max(axis=1)
+    constant = spread <= 1e-8 + 1e-5 * np.abs(reference)
+    return both, separated, constant
 
-    # Cumulative control weight strictly below each tie block, and the block's
-    # own total, so ties can be given half credit without a pairwise loop.
-    cum_control_w = np.concatenate(([0.0], np.cumsum(control_w)))
-    block_starts = np.flatnonzero(np.concatenate(([True], p_sorted[1:] != p_sorted[:-1])))
-    block_ends = np.concatenate((block_starts[1:], [p_sorted.size]))
 
-    block_index = np.repeat(np.arange(block_starts.size), block_ends - block_starts)
-    control_w_below = cum_control_w[block_starts][block_index]
-    control_w_in_block = (cum_control_w[block_ends] - cum_control_w[block_starts])[block_index]
+def _sigmoid(x):
+    """Logistic function; plain numpy is several times faster than scipy's expit."""
+    with np.errstate(over="ignore"):
+        return 1.0 / (1.0 + np.exp(-x))
 
-    concordant_w = control_w_below + 0.5 * (control_w_in_block - control_w)
-    numerator = float(np.sum(case_w * concordant_w))
 
-    return numerator / denominator
+def _row_dot(weights, values):
+    """Return the row-wise inner products of two equally shaped matrices."""
+    return np.einsum("ij,ij->i", weights, values)
+
+
+def weighted_calibration_intercepts(y, offset, weights, max_iter=200, tol=1e-10):
+    """Solve calibration-in-the-large for every row of frequency weights at once.
+
+    Row ``b`` of the result equals :func:`compute_calibration_intercept` applied
+    to the sample that contains participant ``i`` ``weights[b, i]`` times.
+
+    Parameters
+    ----------
+    y
+        Binary outcomes, shape (n,).
+    offset
+        Clipped prediction logits, shape (n,).
+    weights
+        Non-negative frequency weights, shape (B, n).
+
+    Returns
+    -------
+    ndarray
+        Intercept per row; NaN without both outcome classes, without a root
+        inside +/-64 logits (matching the scalar function), or without
+        convergence.
+    """
+    y = np.asarray(y, dtype=float)
+    offset = np.asarray(offset, dtype=float)
+    weights = np.asarray(weights, dtype=float)
+    result = np.full(weights.shape[0], np.nan)
+    observed_cases = weights @ y
+    both = (observed_cases > 0) & (weights @ (1 - y) > 0)
+    has_root = (
+        both
+        & (observed_cases - weights @ _sigmoid(offset - 64.0) > 0)
+        & (observed_cases - weights @ _sigmoid(offset + 64.0) < 0)
+    )
+    rows = np.flatnonzero(has_root)
+    w, target = weights[rows], observed_cases[rows]
+    # Bootstrap rows sit near the average-weight solution, so start there.
+    start = 0.0
+    if rows.size > 1:
+        pilot = weighted_calibration_intercepts(
+            y, offset, w.mean(axis=0, keepdims=True)
+        )[0]
+        start = float(np.clip(pilot, -63.0, 63.0)) if np.isfinite(pilot) else 0.0
+    a = np.full(rows.size, start)
+    low, high = np.full(rows.size, -64.0), np.full(rows.size, 64.0)
+
+    # The score is strictly decreasing in ``a``, so Newton steps kept inside the
+    # current sign-change bracket, with bisection otherwise, always converge.
+    for _ in range(max_iter):
+        if rows.size == 0:
+            break
+        mu = _sigmoid(offset[None, :] + a[:, None])
+        score = target - _row_dot(w, mu)
+        slope = _row_dot(w, mu * (1.0 - mu))
+        low = np.where(score > 0, a, low)
+        high = np.where(score < 0, a, high)
+        newton = a + score / np.where(slope > 0, slope, np.inf)
+        proposal = np.where(
+            (newton > low) & (newton < high), newton, 0.5 * (low + high)
+        )
+        done = np.abs(proposal - a) <= tol * np.maximum(1.0, np.abs(proposal))
+        a = proposal
+        result[rows[done]] = a[done]
+        keep = ~done
+        rows, w, target, a, low, high = (
+            rows[keep],
+            w[keep],
+            target[keep],
+            a[keep],
+            low[keep],
+            high[keep],
+        )
+    return result
+
+
+def weighted_calibration_slopes(
+    y, lp, weights, max_iter=100, tol=1e-10, separated_as_infinite=False
+):
+    """Fit the logistic calibration slope for every row of frequency weights.
+
+    Row ``b`` equals the unpenalized maximum-likelihood slope of
+    ``logit(P(y=1)) = a + b * lp`` on the sample that contains participant
+    ``i`` ``weights[b, i]`` times. Newton's method with step-halving is run to
+    convergence, so the result is the exact MLE rather than an early-stopped
+    solver iterate.
+
+    Parameters
+    ----------
+    y
+        Binary outcomes, shape (n,).
+    lp
+        Clipped prediction logits, shape (n,).
+    weights
+        Non-negative frequency weights, shape (B, n).
+    separated_as_infinite
+        Return the limit of the unbounded MLE for separated rows: ``+inf`` when
+        cases have the higher predictions, ``-inf`` when they have the lower.
+        Bootstrap replicates use this so that separated resamples, which are
+        the most discriminating ones, stay in the replicate distribution.
+
+    Returns
+    -------
+    ndarray
+        Slope per row; NaN without both classes, with constant predictions,
+        without convergence, or with separated predictions unless
+        ``separated_as_infinite``.
+    """
+    y = np.asarray(y, dtype=float)
+    lp = np.asarray(lp, dtype=float)
+    weights = np.asarray(weights, dtype=float)
+    slopes = _fit_slopes_with_warm_start(y, lp, weights, max_iter, tol)
+    if separated_as_infinite:
+        both, _, constant = _replicate_estimability(y, lp, weights)
+        direction = _separation_direction(y, lp, weights)
+        unbounded = both & ~constant & (direction != 0)
+        slopes = np.where(unbounded, np.copysign(np.inf, direction), slopes)
+    return slopes
+
+
+def _separation_direction(y, lp, weights):
+    """Return +1 (cases above controls), -1 (below) or 0 (overlap) per row."""
+    drawn = weights > 0
+    is_case, is_control = drawn & (y == 1), drawn & (y == 0)
+    cases_above = np.where(is_control, lp, -np.inf).max(axis=1) <= np.where(
+        is_case, lp, np.inf
+    ).min(axis=1)
+    cases_below = np.where(is_case, lp, -np.inf).max(axis=1) <= np.where(
+        is_control, lp, np.inf
+    ).min(axis=1)
+    return cases_above.astype(float) - cases_below.astype(float)
+
+
+def _fit_slopes_with_warm_start(y, lp, weights, max_iter, tol):
+    start = (0.0, 1.0)
+    if weights.shape[0] > 1:
+        # Bootstrap rows sit near the average-weight fit, so start there.
+        pilot = _fit_calibration_lines(
+            y, lp, weights.mean(axis=0, keepdims=True), start, max_iter, tol
+        )[0]
+        if np.isfinite(pilot).all():
+            start = (float(pilot[0]), float(pilot[1]))
+    return _fit_calibration_lines(y, lp, weights, start, max_iter, tol)[:, 1]
+
+
+def _fit_calibration_lines(y, lp, weights, start, max_iter, tol):
+    """Return the (intercept, slope) MLE per weight row, NaN where not estimable."""
+    result = np.full((weights.shape[0], 2), np.nan)
+    both, separated, constant = _replicate_estimability(y, lp, weights)
+    rows = np.flatnonzero(both & ~separated & ~constant)
+    w = weights[rows]
+    lp_squared = lp**2
+    a, b = np.full(rows.size, start[0]), np.full(rows.size, start[1])
+
+    def evaluate(w, a, b):
+        # One exp serves both the log-likelihood and the fitted probabilities.
+        eta = a[:, None] + b[:, None] * lp[None, :]
+        decay = np.exp(-np.abs(eta))
+        inverse = 1.0 / (1.0 + decay)
+        mu = np.where(eta >= 0, inverse, decay * inverse)
+        softplus = np.maximum(eta, 0.0) + np.log1p(decay)
+        return _row_dot(w, y * eta - softplus), mu
+
+    def worse(candidate, reference):
+        return candidate < reference - 1e-12 * np.abs(reference)
+
+    current, mu = evaluate(w, a, b)
+    for _ in range(max_iter):
+        if rows.size == 0:
+            break
+        weighted_residual = w * (y - mu)
+        weighted_variance = w * (mu * (1.0 - mu))
+        grad_a, grad_b = weighted_residual.sum(axis=1), weighted_residual @ lp
+        h_aa = weighted_variance.sum(axis=1)
+        h_ab = weighted_variance @ lp
+        h_bb = weighted_variance @ lp_squared
+        det = h_aa * h_bb - h_ab**2
+        solvable = det > 0
+        safe_det = np.where(solvable, det, 1.0)
+        step_a = np.where(solvable, (h_bb * grad_a - h_ab * grad_b) / safe_det, 0.0)
+        step_b = np.where(solvable, (h_aa * grad_b - h_ab * grad_a) / safe_det, 0.0)
+
+        fraction = np.ones(rows.size)
+        updated, updated_mu = evaluate(w, a + step_a, b + step_b)
+        retry = np.flatnonzero(worse(updated, current))
+        for _ in range(40):
+            if retry.size == 0:
+                break
+            fraction[retry] *= 0.5
+            updated[retry], updated_mu[retry] = evaluate(
+                w[retry],
+                a[retry] + fraction[retry] * step_a[retry],
+                b[retry] + fraction[retry] * step_b[retry],
+            )
+            retry = retry[worse(updated[retry], current[retry])]
+        a, b = a + fraction * step_a, b + fraction * step_b
+        current, mu = updated, updated_mu
+
+        moved = np.abs(fraction * step_a) + np.abs(fraction * step_b)
+        done = solvable & (moved <= tol * (1.0 + np.abs(b)))
+        result[rows[done]] = np.column_stack([a[done], b[done]])
+        keep = solvable & ~done
+        rows, w, a, b, current, mu = (
+            rows[keep],
+            w[keep],
+            a[keep],
+            b[keep],
+            current[keep],
+            mu[keep],
+        )
+    return result
+
+
+def weighted_logistic_coefficients(
+    y,
+    design,
+    weights,
+    max_iter=100,
+    tol=1e-10,
+    max_condition=1e10,
+    max_coefficient=50.0,
+):
+    """Fit an unpenalized logistic regression for every row of frequency weights.
+
+    Row ``b`` holds the maximum-likelihood coefficients of
+    ``logit(P(y=1)) = design @ beta`` on the sample that contains participant
+    ``i`` ``weights[b, i]`` times. Newton's method with step-halving runs to
+    convergence, as in :func:`weighted_calibration_slopes`.
+
+    Parameters
+    ----------
+    y
+        Binary outcomes, shape (n,).
+    design
+        Design matrix including any intercept column, shape (n, k). Rows with
+        a non-finite value must carry zero weight.
+    weights
+        Non-negative frequency weights, shape (B, n).
+    max_condition
+        Rows whose weighted information matrix is worse conditioned than this
+        are not estimable, for example when a column is a linear combination
+        of the others in that sample.
+    max_coefficient
+        Rows whose fitted coefficients exceed this in absolute value are
+        treated as separated and not estimable.
+
+    Returns
+    -------
+    ndarray
+        Coefficients, shape (B, k); a row is NaN without both outcome classes,
+        with a rank-deficient design, with separation, or without convergence.
+
+    Raises
+    ------
+    ValueError
+        If shapes disagree or a weighted row of ``design`` is not finite.
+    """
+    y = np.asarray(y, dtype=float)
+    design = np.asarray(design, dtype=float)
+    weights = np.asarray(weights, dtype=float)
+    if design.ndim != 2 or design.shape[0] != y.size or weights.shape[1] != y.size:
+        raise ValueError(
+            f"design must have shape ({y.size}, k) and weights (B, {y.size}); "
+            f"got {design.shape} and {weights.shape}."
+        )
+    finite_rows = np.isfinite(design).all(axis=1)
+    if np.any(weights[:, ~finite_rows] > 0):
+        raise ValueError(
+            "Participants with non-finite covariates must carry zero weight."
+        )
+    design = np.where(finite_rows[:, None], design, 0.0)
+    n_rows, n_columns = weights.shape[0], design.shape[1]
+    result = np.full((n_rows, n_columns), np.nan)
+
+    start = np.zeros(n_columns)
+    if n_rows > 1:
+        # Bootstrap rows sit near the average-weight fit, so start there.
+        pilot = weighted_logistic_coefficients(
+            y,
+            design,
+            weights.mean(axis=0, keepdims=True),
+            max_iter,
+            tol,
+            max_condition,
+            max_coefficient,
+        )[0]
+        if np.isfinite(pilot).all():
+            start = pilot
+
+    both = (weights @ y > 0) & (weights @ (1 - y) > 0)
+    rows = np.flatnonzero(both)
+    w = weights[rows]
+    beta = np.tile(start, (rows.size, 1))
+
+    def log_likelihood(w, beta):
+        eta = beta @ design.T
+        return _row_dot(
+            w, y * eta - (np.maximum(eta, 0.0) + np.log1p(np.exp(-np.abs(eta))))
+        )
+
+    current = log_likelihood(w, beta)
+    for _ in range(max_iter):
+        if rows.size == 0:
+            break
+        mu = _sigmoid(beta @ design.T)
+        gradient = (w * (y - mu)) @ design
+        information = np.einsum("bn,ni,nj->bij", w * mu * (1.0 - mu), design, design)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            condition = np.linalg.cond(information)
+        solvable = np.isfinite(condition) & (condition < max_condition)
+        step = np.zeros_like(beta)
+        if solvable.any():
+            step[solvable] = np.linalg.solve(
+                information[solvable], gradient[solvable][..., None]
+            )[..., 0]
+
+        fraction = np.ones(rows.size)
+        updated = log_likelihood(w, beta + step)
+        retry = np.flatnonzero(updated < current - 1e-12 * np.abs(current))
+        for _ in range(40):
+            if retry.size == 0:
+                break
+            fraction[retry] *= 0.5
+            updated[retry] = log_likelihood(
+                w[retry], beta[retry] + fraction[retry, None] * step[retry]
+            )
+            retry = retry[
+                updated[retry] < current[retry] - 1e-12 * np.abs(current[retry])
+            ]
+        beta = beta + fraction[:, None] * step
+        current = updated
+
+        moved = np.abs(fraction[:, None] * step).sum(axis=1)
+        bounded = np.abs(beta).max(axis=1) <= max_coefficient
+        done = solvable & bounded & (moved <= tol * (1.0 + np.abs(beta).max(axis=1)))
+        result[rows[done]] = beta[done]
+        keep = solvable & bounded & ~done
+        rows, w, beta, current = rows[keep], w[keep], beta[keep], current[keep]
+    return result
 
 
 def compute_scoring_metrics(
@@ -547,19 +906,28 @@ def compute_scoring_metrics(
     Threshold metrics use a zero-denominator convention of 0.0 rather than NaN
     (see ``tests/evaluation/test_metric_conventions.py``). Read them beside the
     support counts: a specificity of 1.0 from zero controls means "no controls",
-    not "no false positives".
+    not "no false positives". ``Precision`` (PPV) was deliberately kept on
+    this same 0.0 convention rather than moved to NaN alongside ``NPV``: doing
+    so would change already-reported numbers, and the two read more
+    consistently sharing one convention than not.
+
+    ``Brier`` is on different scales in the two branches below: the
+    multiclass branch sums squared error across every one-hot column (range
+    [0, 2] for two classes), while the binary branch uses scikit-learn's
+    single-column ``brier_score_loss`` (range [0, 1]). Do not compare a
+    binary and a multiclass Brier value directly; pick one convention before
+    any cross-pipeline comparison.
     """
     y_true = np.array(y_true)
     y_pred_proba = np.array(y_pred_proba)
 
     requested = set(metrics) if metrics is not None else set(ALL_METRIC_NAMES)
-    need_auroc = 'AUROC' in requested
-    need_auprc = 'AUPRC' in requested
-    need_logloss = 'LogLoss' in requested
-    need_brier = 'Brier' in requested
-    need_cal_intercept = 'CalibrationIntercept' in requested
-    need_cal_slope = 'CalibrationSlope' in requested
-    need_model_based = 'ModelBasedAUROC' in requested
+    need_auroc = "AUROC" in requested
+    need_auprc = "AUPRC" in requested
+    need_logloss = "LogLoss" in requested
+    need_brier = "Brier" in requested
+    need_cal_intercept = "CalibrationIntercept" in requested
+    need_cal_slope = "CalibrationSlope" in requested
     need_threshold = bool(requested & THRESHOLD_METRIC_NAMES)
 
     test_classes = np.unique(y_true)
@@ -583,14 +951,18 @@ def compute_scoring_metrics(
     npv = None
     # Binary-only quantities. The multiclass branch leaves them NaN rather than
     # macro-averaging a calibration slope, which has no accepted multiclass form.
-    cal_intercept = cal_slope = model_based_auroc = np.nan
+    cal_intercept = cal_slope = np.nan
 
     if n_test_classes > 2 or n_model_classes > 2:
-        class_indices = np.array([np.where(model_classes == c)[0][0] for c in test_classes])
+        class_indices = np.array(
+            [np.where(model_classes == c)[0][0] for c in test_classes]
+        )
         y_pred_proba_aligned = y_pred_proba[:, class_indices]
 
         # Renormalize: selecting a subset of columns leaves rows summing to < 1.
-        y_pred_proba_aligned = y_pred_proba_aligned / y_pred_proba_aligned.sum(axis=1, keepdims=True)
+        y_pred_proba_aligned = y_pred_proba_aligned / y_pred_proba_aligned.sum(
+            axis=1, keepdims=True
+        )
 
         # y_true_bin is shared by AUROC, AUPRC, and Brier, so it is computed once.
         if need_auroc or need_auprc or need_brier:
@@ -602,11 +974,19 @@ def compute_scoring_metrics(
                 y_true_bin = np.hstack([1 - y_true_bin, y_true_bin])
 
             if need_auroc:
-                auroc = roc_auc_score(y_true_bin, y_pred_proba_aligned, multi_class='ovr', average='macro')
+                auroc = roc_auc_score(
+                    y_true_bin, y_pred_proba_aligned, multi_class="ovr", average="macro"
+                )
             if need_auprc:
-                auprc = average_precision_score(y_true_bin, y_pred_proba_aligned, average='macro')
+                auprc = average_precision_score(
+                    y_true_bin, y_pred_proba_aligned, average="macro"
+                )
             if need_brier:
-                brier_score = np.mean(np.sum((y_true_bin - y_pred_proba_aligned) ** 2, axis=1))
+                # Summed across one-hot columns: range [0, 2] for two classes,
+                # twice the scale of the binary branch's brier_score_loss below.
+                brier_score = np.mean(
+                    np.sum((y_true_bin - y_pred_proba_aligned) ** 2, axis=1)
+                )
 
         if need_logloss:
             log_loss_value = log_loss(y_true, y_pred_proba_aligned)
@@ -614,15 +994,17 @@ def compute_scoring_metrics(
         if need_threshold:
             y_pred = test_classes[np.argmax(y_pred_proba_aligned, axis=1)]
 
-            macro_avg_metrics = compute_macro_avg_metrics(y_true, y_pred, n_test_classes)
+            macro_avg_metrics = compute_macro_avg_metrics(
+                y_true, y_pred, n_test_classes
+            )
 
-            tpr = macro_avg_metrics['Recall (TPR)']
-            precision = macro_avg_metrics['Precision']
-            tnr = macro_avg_metrics['TNR (Specificity)']
-            fpr = macro_avg_metrics['FPR (1 - Specificity)']
-            fnr = macro_avg_metrics['FNR (1 - TPR)']
-            misclassification_rate = macro_avg_metrics['MCR']
-            mcc = macro_avg_metrics['MCC']
+            tpr = macro_avg_metrics["Recall (TPR)"]
+            precision = macro_avg_metrics["Precision"]
+            tnr = macro_avg_metrics["TNR (Specificity)"]
+            fpr = macro_avg_metrics["FPR (1 - Specificity)"]
+            fnr = macro_avg_metrics["FNR (1 - TPR)"]
+            misclassification_rate = macro_avg_metrics["MCR"]
+            mcc = macro_avg_metrics["MCC"]
             bacc = balanced_accuracy_score(y_true, y_pred)
 
     else:
@@ -638,14 +1020,14 @@ def compute_scoring_metrics(
         if need_logloss:
             log_loss_value = log_loss(y_true, y_pred_proba_aligned)
         if need_brier:
+            # Single-column squared error: range [0, 1], half the multiclass
+            # branch's scale above.
             brier_score = brier_score_loss(y_true, y_pred_proba_aligned)
 
         if need_cal_intercept:
             cal_intercept = compute_calibration_intercept(y_true, y_pred_proba_aligned)
         if need_cal_slope:
             cal_slope = compute_calibration_slope(y_true, y_pred_proba_aligned)
-        if need_model_based:
-            model_based_auroc = compute_model_based_c_statistic(y_pred_proba_aligned)
 
         if need_threshold:
             # Strictly above the threshold classifies as a case, so a probability
@@ -660,46 +1042,54 @@ def compute_scoring_metrics(
             # Compute threshold-based metrics. Empty denominators return 0.0, the
             # convention already fixed for the pre-existing metrics; NPV follows
             # it so the whole threshold family reads the same way.
-            tpr = tp / (tp + fn) if (tp + fn) > 0 else 0
-            precision = tp / (tp + fp) if (tp + fp) > 0 else 0
-            npv = tn / (tn + fn) if (tn + fn) > 0 else 0
-            tnr = tn / (tn + fp) if (tn + fp) > 0 else 0
-            fpr = fp / (fp + tn) if (fp + tn) > 0 else 0
-            fnr = fn / (fn + tp) if (fn + tp) > 0 else 0
-            misclassification_rate = (fp + fn) / len(y_true)
-
-            mcc = matthews_corrcoef(y_true, y_pred)
-            bacc = balanced_accuracy_score(y_true, y_pred)
+            if "Sensitivity" in requested:
+                tpr = tp / (tp + fn) if (tp + fn) > 0 else 0
+            if "Precision" in requested:
+                precision = tp / (tp + fp) if (tp + fp) > 0 else 0
+            if "NPV" in requested:
+                npv = tn / (tn + fn) if (tn + fn) > 0 else 0
+            if "Specificity" in requested:
+                tnr = tn / (tn + fp) if (tn + fp) > 0 else 0
+            if "FPR" in requested:
+                fpr = fp / (fp + tn) if (fp + tn) > 0 else 0
+            if "FNR" in requested:
+                fnr = fn / (fn + tp) if (fn + tp) > 0 else 0
+            if "MCR" in requested:
+                misclassification_rate = (fp + fn) / len(y_true)
+            if "MCC" in requested:
+                mcc = matthews_corrcoef(y_true, y_pred)
+            if "BAcc" in requested:
+                bacc = balanced_accuracy_score(y_true, y_pred)
 
     all_results = {}
     if need_auroc:
-        all_results['AUROC'] = auroc
+        all_results["AUROC"] = auroc
     if need_auprc:
-        all_results['AUPRC'] = auprc
+        all_results["AUPRC"] = auprc
     if need_logloss:
-        all_results['LogLoss'] = log_loss_value
+        all_results["LogLoss"] = log_loss_value
     if need_brier:
-        all_results['Brier'] = brier_score
+        all_results["Brier"] = brier_score
     if need_cal_intercept:
-        all_results['CalibrationIntercept'] = cal_intercept
+        all_results["CalibrationIntercept"] = cal_intercept
     if need_cal_slope:
-        all_results['CalibrationSlope'] = cal_slope
-    if need_model_based:
-        all_results['ModelBasedAUROC'] = model_based_auroc
+        all_results["CalibrationSlope"] = cal_slope
     if need_threshold:
-        all_results['MCC'] = mcc
-        all_results['BAcc'] = bacc
-        all_results['Sensitivity'] = tpr
-        all_results['Precision'] = precision
+        all_results["MCC"] = mcc
+        all_results["BAcc"] = bacc
+        all_results["Sensitivity"] = tpr
+        all_results["Precision"] = precision
         # Undefined in the multiclass branch, which has no NPV macro-average.
-        all_results['NPV'] = npv if npv is not None else np.nan
-        all_results['Specificity'] = tnr
-        all_results['FPR'] = fpr
-        all_results['FNR'] = fnr
-        all_results['MCR'] = misclassification_rate
+        all_results["NPV"] = npv if npv is not None else np.nan
+        all_results["Specificity"] = tnr
+        all_results["FPR"] = fpr
+        all_results["FNR"] = fnr
+        all_results["MCR"] = misclassification_rate
 
     if metrics is not None:
-        results = {metric: all_results[metric] for metric in metrics if metric in all_results}
+        results = {
+            metric: all_results[metric] for metric in metrics if metric in all_results
+        }
     else:
         results = all_results
 
@@ -709,92 +1099,3 @@ def compute_scoring_metrics(
     results.update(compute_support(y_true))
 
     return results
-
-
-def summarize_scoring_metrics(metrics_list):
-    """
-    Aggregate values of metrics across multiple seeds.
-
-    Mean and CI are rounded for display; SEM is kept at full precision because
-    ``compute_pooled_stats`` uses it as an inverse-variance weight and skips
-    ``SEM <= 0``, so a rounded-to-zero SEM would drop that group from the pool.
-
-    Metrics are taken as the union across seeds; one present in only some seeds
-    is summarized over those seeds with a warning.
-
-    Parameters:
-    -----------
-    metrics_list : list of dict
-        List of metric dictionaries from multiple seeds.
-
-    Returns:
-    --------
-    dict
-        Dictionary containing mean, full-precision SEM, and 95% CI for each metric.
-    """
-    if not metrics_list:
-        return {}
-
-    all_metric_names = set()
-    for metric_dict in metrics_list:
-        all_metric_names.update(metric_dict.keys())
-
-    summarized = {}
-    for metric in sorted(all_metric_names):
-        values = [m[metric] for m in metrics_list if metric in m]
-        if len(values) != len(metrics_list):
-            warnings.warn(
-                f"Metric '{metric}' is present in only {len(values)}/{len(metrics_list)} "
-                "seed(s); summarizing over the seeds where it is available. Its SEM/CI "
-                "may not be directly comparable to metrics computed from the full seed count."
-            )
-        mean = np.mean(values)
-        metric_sem = sem(values)
-        ci = t.interval(0.95, len(values)-1, loc=mean, scale=metric_sem)
-        summarized[metric] = {
-            'Mean': round(mean, 3),
-            'SEM': float(metric_sem),
-            'CI': (round(ci[0], 3), round(ci[1], 3))
-        }
-    return summarized
-
-def aggregate_all_metrics(metrics, model_keys, set_type, var, all_metrics):
-    """Aggregate scoring metrics for each model and variable of interest.
-
-    Parameters
-    ----------
-    metrics : dict
-        Nested metrics structured by model, split, and variable.
-    model_keys : iterable
-        Identifiers for the models to aggregate.
-    set_type : str
-        Evaluation split to read (for example ``test_in``).
-    var : str
-        Variable key within the nested metrics.
-    all_metrics : iterable
-        Metric names expected in the output.
-
-    Returns
-    -------
-    dict
-        Aggregated statistics per model and metric.
-    """
-    aggregated_results = {}
-    for model_key in model_keys:
-        aggregated_results[model_key] = {}
-        if var in metrics[model_key][set_type]:
-            model_agg = summarize_scoring_metrics(metrics[model_key][set_type][var])
-            for metric in all_metrics:
-                if metric in model_agg:
-                    aggregated_results[model_key][metric] = {
-                        'Mean': model_agg[metric]['Mean'],
-                        'SEM': model_agg[metric]['SEM'],
-                        'CI': model_agg[metric]['CI']
-                    }
-        else:
-            warnings.warn(
-                f"Variable '{var}' not found for model '{model_key}' in set '{set_type}'. "
-                "This model produced no results for this split -- check for a stale "
-                "PIPELINE_KEYS/MODEL_KEYS mismatch."
-            )
-    return aggregated_results

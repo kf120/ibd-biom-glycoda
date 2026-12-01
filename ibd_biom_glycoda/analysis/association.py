@@ -1,25 +1,53 @@
-# -*- coding: utf-8 -*-
-"""
-@author: Kostis Flevaris
-"""
+"""Association analyses for compositional IgG glycomics data."""
 
-import pandas as pd
+import warnings
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
 import numpy as np
+import pandas as pd
 import statsmodels.formula.api as smf
-
 from scipy import stats
-from joblib import Parallel, delayed
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
-from statsmodels.stats.diagnostic import linear_reset
-from statsmodels.stats.outliers_influence import variance_inflation_factor
-from adjustText import adjust_text
+from statsmodels.stats.diagnostic import het_breuschpagan, linear_reset
+from statsmodels.stats.multitest import multipletests
 
-from ibd_biom_glycoda.utils.helpers import natural_sort_key
+from ibd_biom_glycoda.data.transformations import apply_clr_transformation
 
-def preprocess_linear_modeling(df, disease_cat=['Non-IBD', 'CD', 'UC'], center_age=True):
+ASSOCIATION_FORMULA_RHS = (
+    "C(DISEASE, Treatment('HC')) * Age + "
+    "C(Sex, Treatment('F')) * Age + I(Age**2) + "
+    "C(Cohort, Treatment('UK'))"
+)
+DISEASE_MAIN_TERMS = (
+    "C(DISEASE, Treatment('HC'))[T.SC]",
+    "C(DISEASE, Treatment('HC'))[T.CD]",
+    "C(DISEASE, Treatment('HC'))[T.UC]",
+)
+
+
+@dataclass
+class AssociationRepresentations:
+    """Validated percentage and deterministic CLR modeling frames."""
+
+    percentage: pd.DataFrame
+    clr: pd.DataFrame
+    contract_summary: pd.DataFrame
+
+
+@dataclass
+class AssociationModelResults:
+    """Fitted HC3 models and their multiplicity-adjusted terms."""
+
+    fits: Mapping[str, Any]
+    terms: pd.DataFrame
+
+
+def preprocess_linear_modeling(
+    df, disease_cat=("Non-IBD", "CD", "UC"), center_age=True
+):
     """
-    Ensure categorical encoding for ``Sex``, ``Cohort`` and ``DISEASE`` 
+    Ensure categorical encoding for ``Sex``, ``Cohort`` and ``DISEASE``
     and optionally center the ``Age`` column around 40 years old
 
     Parameters
@@ -27,7 +55,7 @@ def preprocess_linear_modeling(df, disease_cat=['Non-IBD', 'CD', 'UC'], center_a
     df : pandas.DataFrame
         Input dataframe containing at least ``Age``, ``Sex``, ``Cohort`` and
         ``DISEASE`` columns.
-    disease_cat : list of str, default ['Non-IBD', 'CD', 'UC']
+    disease_cat : sequence of str, default ('Non-IBD', 'CD', 'UC')
         Ordered categories to use for the ``DISEASE`` categorical.
     center_age : bool, default True
         If True, center the ``Age`` column around 40 years old.
@@ -41,15 +69,18 @@ def preprocess_linear_modeling(df, disease_cat=['Non-IBD', 'CD', 'UC'], center_a
     df = df.copy()
 
     if center_age:
-        df['Age'] = df['Age'] - 40
+        df["Age"] = df["Age"] - 40
 
     df["Sex"] = df["Sex"].astype("category")
     df["Cohort"] = df["Cohort"].astype("category")
-    df["DISEASE"] = pd.Categorical(df["DISEASE"], categories=disease_cat, ordered=True)
+    df["DISEASE"] = pd.Categorical(
+        df["DISEASE"], categories=list(disease_cat), ordered=True
+    )
 
     return df
 
-def check_ols_diagnostics(results_fixed, alpha=0.05, cooks_concern=0.5, verbose = True):
+
+def check_ols_diagnostics(results_fixed, alpha=0.05, cooks_concern=0.5, verbose=True):
     """
     Per-GP diagnostics that vary across models: functional form (RESET),
     influential observations (Cook's distance), and residual shape.
@@ -78,54 +109,57 @@ def check_ols_diagnostics(results_fixed, alpha=0.05, cooks_concern=0.5, verbose 
         n = len(resid)
         conservative_threshold = 4 / n
 
-        # Ramsey RESET — functional form misspecification
         try:
             reset_res = linear_reset(ols, power=2, use_f=True)
             reset_p = float(reset_res.pvalue)
             reset_f = float(reset_res.fvalue)
-        except Exception as exc:
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            warnings.warn(
+                f"RESET could not be computed for {glycan} ({exc!r}); "
+                "its functional form is unchecked.",
+                stacklevel=2,
+            )
             reset_p = np.nan
             reset_f = np.nan
 
-        # Cook's distance — influential observations
         infl = ols.get_influence()
         cooks = infl.cooks_distance[0]
         max_cooks = float(cooks.max())
         n_above_conservative = int((cooks > conservative_threshold).sum())
         n_above_concern = int((cooks > cooks_concern).sum())
 
-        # Cook's distance distribution
         cooks_median = float(np.median(cooks))
         cooks_p95 = float(np.percentile(cooks, 95))
         cooks_p99 = float(np.percentile(cooks, 99))
 
-        # Residual shape
         skew = float(stats.skew(resid))
         kurt = float(stats.kurtosis(resid))
 
-        diag_recs.append({
-            'glycan': glycan,
-            'n_obs': n,
-            'reset_F': reset_f,
-            'reset_p': reset_p,
-            'reset_fail': reset_p < alpha if np.isfinite(reset_p) else None,
-            'max_cooks_d': max_cooks,
-            'cooks_median': cooks_median,
-            'cooks_p95': cooks_p95,
-            'cooks_p99': cooks_p99,
-            'n_cooks_above_4n': n_above_conservative,
-            'cooks_4n_threshold': conservative_threshold,
-            'n_cooks_above_concern': n_above_concern,
-            'cooks_concern_threshold': cooks_concern,
-            'resid_skew': skew,
-            'resid_kurtosis': kurt,
-        })
+        diag_recs.append(
+            {
+                "glycan": glycan,
+                "n_obs": n,
+                "reset_F": reset_f,
+                "reset_p": reset_p,
+                "reset_fail": reset_p < alpha if np.isfinite(reset_p) else None,
+                "max_cooks_d": max_cooks,
+                "cooks_median": cooks_median,
+                "cooks_p95": cooks_p95,
+                "cooks_p99": cooks_p99,
+                "n_cooks_above_4n": n_above_conservative,
+                "cooks_4n_threshold": conservative_threshold,
+                "n_cooks_above_concern": n_above_concern,
+                "cooks_concern_threshold": cooks_concern,
+                "resid_skew": skew,
+                "resid_kurtosis": kurt,
+            }
+        )
 
     df_diag = pd.DataFrame(diag_recs)
 
     if verbose:
-        n_reset_fail = df_diag['reset_fail'].sum()
-        n_concern = (df_diag['n_cooks_above_concern'] > 0).sum()
+        n_reset_fail = df_diag["reset_fail"].sum()
+        n_concern = (df_diag["n_cooks_above_concern"] > 0).sum()
 
         print("=" * 68)
         print("  PER-GP OLS DIAGNOSTICS")
@@ -136,15 +170,15 @@ def check_ols_diagnostics(results_fixed, alpha=0.05, cooks_concern=0.5, verbose 
         print()
 
         problems = df_diag[
-            df_diag['reset_fail'] | (df_diag['n_cooks_above_concern'] > 0)
+            df_diag["reset_fail"] | (df_diag["n_cooks_above_concern"] > 0)
         ]
         if not problems.empty:
             print("  Flagged GPs:")
             for _, row in problems.iterrows():
                 flags = []
-                if row['reset_fail']:
+                if row["reset_fail"]:
                     flags.append(f"RESET p={row['reset_p']:.4g}")
-                if row['n_cooks_above_concern'] > 0:
+                if row["n_cooks_above_concern"] > 0:
                     flags.append(
                         f"{row['n_cooks_above_concern']} obs with "
                         f"Cook's D > {cooks_concern} "
@@ -156,80 +190,150 @@ def check_ols_diagnostics(results_fixed, alpha=0.05, cooks_concern=0.5, verbose 
 
         print()
         print("  Cook's distance distribution across all GPs:")
-        print(f"    Median:  {df_diag['cooks_median'].min():.6f} – "
-              f"{df_diag['cooks_median'].max():.6f}")
-        print(f"    P95:     {df_diag['cooks_p95'].min():.4f} – "
-              f"{df_diag['cooks_p95'].max():.4f}")
-        print(f"    P99:     {df_diag['cooks_p99'].min():.4f} – "
-              f"{df_diag['cooks_p99'].max():.4f}")
-        print(f"    Max:     {df_diag['max_cooks_d'].min():.4f} – "
-              f"{df_diag['max_cooks_d'].max():.4f}")
+        print(
+            f"    Median:  {df_diag['cooks_median'].min():.6f} – "
+            f"{df_diag['cooks_median'].max():.6f}"
+        )
+        print(
+            f"    P95:     {df_diag['cooks_p95'].min():.4f} – "
+            f"{df_diag['cooks_p95'].max():.4f}"
+        )
+        print(
+            f"    P99:     {df_diag['cooks_p99'].min():.4f} – "
+            f"{df_diag['cooks_p99'].max():.4f}"
+        )
+        print(
+            f"    Max:     {df_diag['max_cooks_d'].min():.4f} – "
+            f"{df_diag['max_cooks_d'].max():.4f}"
+        )
 
+        max_cooks = df_diag["max_cooks_d"].max()
+        relation = "above" if max_cooks > cooks_concern else "at or below"
         print()
-        print(f"  Note: Using conservative 4/n threshold "
-              f"({df_diag['cooks_4n_threshold'].iloc[0]:.4f}),")
-        print(f"  all GPs show {df_diag['n_cooks_above_4n'].min()}-"
-              f"{df_diag['n_cooks_above_4n'].max()} observations above threshold.")
-        print(f"  However, max Cook's D across all GPs is "
-              f"{df_diag['max_cooks_d'].max():.4f},")
-        print(f"  well below the concern threshold of {cooks_concern}.")
+        print(
+            f"  Observations above the conservative 4/n threshold "
+            f"({df_diag['cooks_4n_threshold'].iloc[0]:.4f}): "
+            f"{df_diag['n_cooks_above_4n'].min()}-"
+            f"{df_diag['n_cooks_above_4n'].max()} per GP."
+        )
+        print(
+            f"  Max Cook's D across all GPs is {max_cooks:.4f}, "
+            f"{relation} the concern threshold of {cooks_concern}."
+        )
         print("=" * 68)
 
     return df_diag
 
 
-def check_vif(ols_fit, vif_threshold=5.0, verbose=True):
-    """
-    VIF and condition number for one OLS model. Since the design matrix
-    is identical across all GPs, this only needs to be run once.
+def check_term_collinearity(ols_fit) -> tuple[pd.DataFrame, float]:
+    """Generalized VIF per model term and the column-equilibrated condition number.
+
+    A categorical factor or an interaction spans several design columns, so
+    per-column VIFs depend on the coding and reference level. The generalized
+    VIF (Fox and Monette, 1992) treats each term's columns as one block:
+    ``GVIF = det(R_term) det(R_rest) / det(R)`` over the correlation matrix of
+    the non-intercept columns. ``GVIF ** (1 / (2 df))`` is comparable with
+    ``sqrt(VIF)`` across terms of different size, and equals it for 1-df terms.
+
+    The condition number is computed after scaling every design column,
+    intercept included, to unit length (Belsley, Kuh and Welsch), so it does
+    not reflect the units of age.
+
+    Lower-order terms of an interaction depend on where continuous variables
+    are centered; their GVIF does too. The highest-order terms, and joint tests
+    of complete term families, do not.
 
     Parameters
     ----------
     ols_fit : statsmodels OLS result
-        Any single fitted model (design matrix is shared).
-    vif_threshold : float
-        VIF values at or above this are flagged.
-    verbose : bool
-        If True, prints formatted summary.
+        A fit from a Patsy formula, so that term-to-column blocks are known.
 
     Returns
     -------
-    pd.DataFrame
-        One row per predictor with VIF values.
+    tuple of (pandas.DataFrame, float)
+        One row per non-intercept term (``term``, ``df``, ``GVIF``,
+        ``GVIF_1_2df``), and the equilibrated condition number.
+
+    Raises
+    ------
+    ValueError
+        If the fit carries no Patsy design information.
     """
+    design_info = getattr(ols_fit.model.data, "design_info", None)
+    if design_info is None:
+        raise ValueError("The fit has no Patsy design information.")
+    exog = np.asarray(ols_fit.model.exog, dtype=float)
+    names = list(ols_fit.model.exog_names)
+    intercept = [i for i, name in enumerate(names) if name == "Intercept"]
+    non_intercept = [i for i in range(len(names)) if i not in intercept]
+    correlation = np.corrcoef(exog[:, non_intercept], rowvar=False)
+    position = {names[i]: k for k, i in enumerate(non_intercept)}
+    determinant = np.linalg.det(correlation)
 
-    X = ols_fit.model.exog
-    names = ols_fit.model.exog_names
-    cond_number = float(np.linalg.cond(X))
+    rows = []
+    for term, columns in design_info.term_name_slices.items():
+        if term == "Intercept":
+            continue
+        block = [position[name] for name in names[columns]]
+        rest = [k for k in range(len(non_intercept)) if k not in block]
+        gvif = (
+            np.linalg.det(correlation[np.ix_(block, block)])
+            * np.linalg.det(correlation[np.ix_(rest, rest)])
+            / determinant
+        )
+        rows.append(
+            {
+                "term": term,
+                "df": len(block),
+                "GVIF": float(gvif),
+                "GVIF_1_2df": float(gvif ** (1 / (2 * len(block)))),
+            }
+        )
+    equilibrated = exog / np.linalg.norm(exog, axis=0)
+    return pd.DataFrame(rows), float(np.linalg.cond(equilibrated))
 
-    vif_recs = []
-    for i, name in enumerate(names):
-        vif = float(variance_inflation_factor(X, i))
-        is_intercept = name.lower() in ('intercept', 'const')
-        flagged = (not is_intercept) and np.isfinite(vif) and (vif >= vif_threshold)
-        vif_recs.append({
-            'predictor': name,
-            'VIF': vif,
-            'flagged': flagged,
-        })
 
-    df_vif = pd.DataFrame(vif_recs)
+def check_residual_variance(
+    results_fixed: Mapping[str, Any],
+    groups: pd.DataFrame,
+) -> pd.DataFrame:
+    """Breusch-Pagan test and residual spread across groups, per response.
 
-    if verbose:
-        n_flagged = df_vif['flagged'].sum()
-        print("=" * 68)
-        print("  VIF & CONDITION NUMBER (shared design matrix)")
-        print("=" * 68)
-        print(f"  Condition number: {cond_number:.1f}")
-        print(f"  VIF threshold:    {vif_threshold}")
-        print(f"  Predictors flagged: {n_flagged} / {len(df_vif)}")
-        print()
-        for _, row in df_vif.iterrows():
-            flag = " * " if row['flagged'] else ""
-            print(f"    {row['predictor']:40s}  VIF = {row['VIF']:.1f}{flag}")
-        print("=" * 68)
+    HC3 standard errors remain valid under heteroscedasticity, but residual
+    permutation tests assume exchangeable residuals, and a variance that
+    differs by disease is itself a description of the data. Each grouping
+    column of ``groups`` gives the ratio of the largest to the smallest group
+    residual standard deviation.
 
-    return df_vif
+    Parameters
+    ----------
+    results_fixed : mapping
+        Response name -> fitted OLS result.
+    groups : pandas.DataFrame
+        Grouping columns indexed like the fitted rows.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per response: Breusch-Pagan LM statistic and p-value, and
+        ``sd_ratio_<column>`` for each grouping column.
+    """
+    rows = []
+    for response, fit in results_fixed.items():
+        residuals = pd.Series(np.asarray(fit.resid), index=fit.model.data.row_labels)
+        lm, lm_p, _, _ = het_breuschpagan(residuals.to_numpy(), fit.model.exog)
+        row = {
+            "response": response,
+            "breusch_pagan_lm": float(lm),
+            "breusch_pagan_p": float(lm_p),
+        }
+        aligned = groups.loc[residuals.index]
+        for column in aligned.columns:
+            spread = residuals.groupby(aligned[column], observed=True).std(ddof=1)
+            row[f"sd_ratio_{column}"] = float(spread.max() / spread.min())
+        rows.append(row)
+    return pd.DataFrame(rows)
+
 
 def collect_model_terms(glycan, fit, prefixes=None):
     """
@@ -261,749 +365,323 @@ def collect_model_terms(glycan, fit, prefixes=None):
     records = []
     for param in params.index:
         if any(param.startswith(pref) for pref in prefixes):
-            records.append({
-                'glycan': glycan,
-                'param': param,
-                'est_fixed': params[param],
-                'se_fixed': ses[param],
-                'pval_fixed': pvals[param],
-            })
+            records.append(
+                {
+                    "glycan": glycan,
+                    "param": param,
+                    "est_fixed": params[param],
+                    "se_fixed": ses[param],
+                    "pval_fixed": pvals[param],
+                }
+            )
     return records
 
-def _run_one_perm(perm_idx, df_model, coda_cols, formula_rhs, cov_type, coef_names, thresholds, seed):
-    rng = np.random.default_rng(seed + perm_idx)
-    df_perm = df_model.copy()
-    df_perm['DISEASE'] = rng.permutation(df_perm['DISEASE'].values)
 
-    perm_pvals = {c: [] for c in coef_names}
-    for glycan in coda_cols:
-        formula = f"{glycan} ~ {formula_rhs}"
-        fit = smf.ols(formula, data=df_perm).fit(cov_type=cov_type)
-        for c in coef_names:
-            if c in fit.pvalues:
-                perm_pvals[c].append(fit.pvalues[c])
-            else:
-                perm_pvals[c].append(1.0)
-
-    result = {}
-    for c in coef_names:
-        pvals = np.array(perm_pvals[c])
-        result[c] = np.array([(pvals < t).sum() for t in thresholds])
-    return result
-
-
-def run_permutation_fdr(
-    df_model, coda_cols, formula_rhs, cov_type, coef_names,
-    n_perm=1000, seed=42, n_jobs=-1,
-):
-    """
-    Estimate permutation-based FDR for selected model coefficients.
+def prepare_association_representations(
+    frame: pd.DataFrame,
+    feature_cols: Sequence[str],
+    *,
+    disease_order: Sequence[str] = ("HC", "SC", "CD", "UC"),
+    closure_total: float = 100.0,
+    closure_atol: float = 1e-8,
+    clr_atol: float = 1e-10,
+    random_state: int = 42,
+) -> AssociationRepresentations:
+    """Prepare matched percentage and deterministic CLR modeling frames.
 
     Parameters
     ----------
-    df_model : pandas.DataFrame
-        Modeling dataframe containing response glycans and predictors.
-    coda_cols : list of str
-        Glycan column names to fit as responses.
-    formula_rhs : str
-        Right-hand side of the regression formula (predictor terms).
-    cov_type : str
-        Covariance estimator passed to statsmodels ``fit(cov_type=...)``.
-    coef_names : list of str
-        Coefficient names for which permutation FDR is computed.
-    n_perm : int, default 1000
-        Number of disease-label permutations.
-    seed : int, default 42
-        Base random seed for reproducible permutations.
-    n_jobs : int, default -1
-        Number of parallel workers for permutations.
+    frame : pandas.DataFrame
+        Sample-level metadata and strictly positive closed compositions.
+    feature_cols : sequence of str
+        Ordered compositional peak columns.
+    disease_order : sequence of str, optional
+        Ordered disease categories, with the reference category first.
+    closure_total : float, optional
+        Required total for each closed composition.
+    closure_atol : float, optional
+        Absolute tolerance for the closure contract.
+    clr_atol : float, optional
+        Absolute tolerance for the deterministic CLR zero-sum contract.
+    random_state : int, optional
+        Explicit reproducibility interface; deterministic CLR draws no noise.
 
     Returns
     -------
-    dict of pandas.DataFrame
-        Mapping ``coefficient -> results dataframe`` with columns
-        ``glycan``, ``raw_p``, and ``perm_fdr``, sorted by ``raw_p``.
+    AssociationRepresentations
+        Matched modeling frames and a compact contract summary.
     """
+    features = list(feature_cols)
+    required = ["Age", "Sex", "Cohort", "DISEASE", *features]
+    missing = [column for column in required if column not in frame]
+    if missing:
+        raise KeyError(f"Association frame is missing columns: {missing}")
+    if not features:
+        raise ValueError("feature_cols must contain at least one peak")
+    if len(features) != len(set(features)):
+        raise ValueError("feature_cols must contain unique peak names")
+    if not frame.index.is_unique:
+        raise ValueError("Association samples must have a unique index")
 
-    thresholds = np.arange(0.001, 1.001, 0.001)
+    values = frame[features].astype(float)
+    array = values.to_numpy()
+    if not np.isfinite(array).all() or (array <= 0).any():
+        raise ValueError("Compositional peaks must be finite and strictly positive")
+    row_sums = values.sum(axis=1)
+    if not np.allclose(row_sums, closure_total, rtol=0.0, atol=closure_atol):
+        raise ValueError(f"Compositional rows must sum to {closure_total:g}")
 
-    obs_pvals = {c: [] for c in coef_names}
-    for glycan in coda_cols:
-        formula = f"{glycan} ~ {formula_rhs}"
-        fit = smf.ols(formula, data=df_model).fit(cov_type=cov_type)
-        for c in coef_names:
-            if c in fit.pvalues:
-                obs_pvals[c].append(fit.pvalues[c])
-            else:
-                obs_pvals[c].append(np.nan)
-    obs_pvals = {c: np.array(v) for c, v in obs_pvals.items()}
-
-    perm_results = Parallel(n_jobs=n_jobs, backend='loky', verbose=10)(
-        delayed(_run_one_perm)(
-            i, df_model, coda_cols, formula_rhs, cov_type, coef_names, thresholds, seed
-        )
-        for i in range(n_perm)
+    clr_values = apply_clr_transformation(
+        values,
+        group1=frame.index.tolist(),
+        group2=[],
+        gamma=0.0,
+        custom_scale=None,
+        random_state=random_state,
     )
-
-    null_counts = {c: np.zeros((n_perm, len(thresholds))) for c in coef_names}
-    for i, res in enumerate(perm_results):
-        for c in coef_names:
-            null_counts[c][i, :] = res[c]
-
-    # Step-up permutation FDR: adjusted p = mean null exceedance / observed discoveries.
-    results = {}
-    for c in coef_names:
-        pvals = obs_pvals[c]
-        sorted_idx = np.argsort(pvals)
-        adjusted = np.ones(len(pvals))
-
-        for i, idx in enumerate(sorted_idx):
-            p = pvals[idx]
-            n_disc = (pvals <= p).sum()
-            t_idx = max(np.searchsorted(thresholds, p, side='right') - 1, 0)
-            mean_null = null_counts[c][:, t_idx].mean()
-            if n_disc > 0:
-                adjusted[idx] = min(mean_null / n_disc, 1.0)
-
-        for i in range(len(sorted_idx) - 2, -1, -1):
-            adjusted[sorted_idx[i]] = min(adjusted[sorted_idx[i]], adjusted[sorted_idx[i + 1]])
-
-        results[c] = pd.DataFrame({
-            'glycan': coda_cols,
-            'raw_p': pvals,
-            'perm_fdr': adjusted,
-        }).sort_values('raw_p')
-
-    return results
-
-
-def prepare_volcano_data(df_compare, alpha, correction_method='fdr_bh'):
-    """
-    Prepare data for volcano plot (main disease effects only).
-    
-    Parameters:
-    -----------
-    df_compare : DataFrame
-        Comparison dataframe with est_fixed, pval_fixed_adj, param columns
-    alpha : float
-        Significance threshold
-    
-    Returns:
-    --------
-    df_volcano : DataFrame
-        Data for volcano plot with columns: Disease, est_fixed, log10p, Significant,
-        CI_lower, CI_upper
-    fdr_line : float
-        Y-axis position for FDR threshold line
-    disease_groups : list
-        Detected disease groups
-    """
-    # Main DISEASE effects only; ":" in a param name marks an interaction term.
-    df_main = df_compare[
-        df_compare['param'].str.startswith("C(DISEASE") &
-        ~df_compare['param'].str.contains(":", na=False)
-    ].copy()
-    
-    # patsy contrast encoding: C(DISEASE)[T.CD] -> 'CD'.
-    df_main['Disease'] = df_main['param'].apply(
-        lambda x: x.split("[T.")[1].rstrip("]") if "[T." in x else None
-    )
-    
-    if correction_method == 'fdr_bh':
-        df_main['log10p'] = -np.log10(df_main['pval_fixed_adj_bh'])
-        df_main['Significant'] = df_main['pval_fixed_adj_bh'] < alpha
-    else:
-        df_main['log10p'] = -np.log10(df_main['pval_fixed_adj_by'])
-        df_main['Significant'] = df_main['pval_fixed_adj_by'] < alpha
-
-    # e.g. GP9 from GP9_FA2_3_G1.
-    df_main['GP_label'] = df_main['glycan'].str.extract(r'(GP\d+)', expand=False)
-
-    df_main['CI_lower'] = df_main['est_fixed'] - 1.96 * df_main['se_fixed']
-    df_main['CI_upper'] = df_main['est_fixed'] + 1.96 * df_main['se_fixed']
-
-    fdr_line = -np.log10(alpha)
-    disease_groups = sorted(df_main['Disease'].unique())
-
-    # Label the 10 most significant points above the FDR line.
-    df_main['TopLabel'] = False
-    top_idx = (
-        df_main[df_main['log10p'] >= fdr_line]
-        .sort_values('log10p', ascending=False)
-        .head(10)
-        .index
-    )
-    df_main.loc[top_idx, 'TopLabel'] = True
-    
-    return df_main, fdr_line, disease_groups
-
-
-def prepare_barplot_data(df_compare, alpha, correction_method='fdr_bh'):
-    """
-    Prepare data for disease effect bar plot.
-    
-    Parameters:
-    -----------
-    df_compare : DataFrame
-        Comparison dataframe with columns: glycan, param, est_fixed, pval_fixed_adj
-    alpha : float
-        Significance threshold
-    correction_method : str
-        Correction method for p-values ('fdr_bh' or 'fdr_by')
-
-    Returns:
-    --------
-    df_bar : DataFrame
-        Data for bar plot with columns: Glycan, Disease, EffectSize, p_value,
-        Significant, CI_lower, CI_upper
-    disease_groups : list
-        Detected disease groups
-    """
-    df_main = df_compare[
-        df_compare['param'].str.startswith("C(DISEASE") &
-        ~df_compare['param'].str.contains(":", na=False)
-    ].copy()
-
-    df_main['Disease'] = df_main['param'].apply(
-        lambda x: x.split("[T.")[1].rstrip("]") if "[T." in x else None
-    )
-
-    if correction_method == 'fdr_bh':
-        df_main['pval_fixed_adj'] = df_main['pval_fixed_adj_bh']
-    else:
-        df_main['pval_fixed_adj'] = df_main['pval_fixed_adj_by']
-
-    df_bar = df_main[[
-        'glycan',
-        'Disease',
-        'est_fixed',
-        'pval_fixed_adj',
-        'se_fixed'
-    ]].rename(columns={
-        'glycan': 'Glycan',
-        'est_fixed': 'EffectSize',
-        'pval_fixed_adj': 'p_value'
-    })
-
-    df_bar["Significant"] = df_bar["p_value"] < alpha
-
-    df_bar['CI_lower'] = df_bar['EffectSize'] - 1.96 * df_bar['se_fixed']
-    df_bar['CI_upper'] = df_bar['EffectSize'] + 1.96 * df_bar['se_fixed']
-
-    glycan_order = sorted(
-        df_bar['Glycan'].unique(), 
-        key=natural_sort_key
-    )
-    df_bar['Glycan'] = pd.Categorical(
-        df_bar['Glycan'], 
-        categories=glycan_order, 
-        ordered=True
-    )
-    df_bar = df_bar.sort_values('Glycan')
-
-    disease_groups = sorted(df_bar['Disease'].unique())
-    
-    return df_bar, disease_groups
-    
-def plot_disease_volcano(df_volcano, fdr_line, disease_colors, ax, legend_order=None):
-    """
-    Plot volcano plot of disease main effects.
-    
-    Parameters:
-    -----------
-    df_volcano : DataFrame
-        Volcano data from prepare_volcano_data()
-    fdr_line : float
-        Y-position for FDR threshold line
-    disease_colors : dict
-        Mapping of disease -> color
-    reference_group : str
-        Name of reference group (e.g., 'HC', 'Non-IBD')
-    ax : matplotlib axis
-        Axis to plot on
-    legend_order : list, optional
-        Ordered list of disease names for legend display.
-        If None, uses sorted disease order.
-    
-    Returns:
-    --------
-    ax : matplotlib axis
-    """
-    disease_groups = sorted(df_volcano['Disease'].unique())
-
-    for disease in disease_groups:
-        for is_sig, alpha_val in [(True, 1.0), (False, 0.3)]:
-            subset = df_volcano[
-                (df_volcano["Disease"] == disease) & 
-                (df_volcano["Significant"] == is_sig)
-            ]
-            
-            if len(subset) == 0:
-                continue
-            
-            pts = ax.scatter(
-                subset['est_fixed'],
-                subset['log10p'],
-                marker='o',
-                s=60,
-                facecolors=disease_colors[disease] if is_sig else 'white',
-                edgecolors=disease_colors[disease],
-                alpha=alpha_val,
-                linewidth=1.5
-            )
-    
-    ax.axhline(fdr_line, color='black', linestyle='--', linewidth=1)
-    ax.set_ylabel(r"$-\log_{10}$(FDR-adjusted p-value)")
-    
-    ordered_diseases = legend_order or disease_groups
-    handles = [
-        Line2D([0], [0], marker='o', color='w',
-               markerfacecolor=disease_colors[d], markeredgecolor=disease_colors[d],
-               markersize=8, label=d)
-        for d in ordered_diseases
-    ]
-    handles.append(
-        Line2D([0], [0], linestyle='--', color='black', linewidth=1, label='FDR threshold')
-    )
-    ax.legend(handles=handles, fontsize='small', frameon=False)
-    
-    # Points flagged by prepare_volcano_data's top-10 selection.
-    if 'TopLabel' in df_volcano.columns:
-        df_labels = df_volcano[df_volcano['TopLabel']].copy()
-        df_labels = df_labels.dropna(subset=['GP_label'])
-        
-        texts = []
-        for _, row in df_labels.iterrows():
-            texts.append(
-                ax.text(
-                    row['est_fixed'],
-                    row['log10p'],
-                    row['GP_label'],
-                    fontsize='x-small',
-                    ha='center',
-                    va='center',
-                )
-            )
-        
-        adjust_text(
-            texts,
-            x=df_volcano['est_fixed'].values,
-            y=df_volcano['log10p'].values,
-            arrowprops=dict(
-                arrowstyle='-',
-                color='grey',
-                lw=0.5,
-                alpha=0.6,
-                shrinkA=5,   
-                shrinkB=5,   
-            ),
-            expand=(1.5, 1.5),
-            force_text=(0.8, 0.8),
-            force_points=(0.5, 0.5),
-            ax=ax,
+    clr_row_sums = clr_values.sum(axis=1)
+    if not np.allclose(clr_row_sums, 0.0, rtol=0.0, atol=clr_atol):
+        maximum_error = float(np.abs(clr_row_sums).max())
+        raise ValueError(
+            "CLR coordinates must sum to zero within each sample; "
+            f"maximum absolute error is {maximum_error:.3g}"
         )
 
-        ax.grid(alpha=0.3)
-    
-    return ax
-
-
-def plot_disease_barplot(
-    df_bar,
-    disease_colors,
-    reference_group,
-    ax,
-    legend_order=None,
-    group_spacing=1.25,
-):
-    """
-    Plot grouped horizontal bars for disease effects by glycan.
-
-    Parameters
-    ----------
-    df_bar : pandas.DataFrame
-        Bar-plot input with columns ``Glycan``, ``Disease``, ``EffectSize``,
-        and ``Significant``.
-    disease_colors : dict
-        Mapping from disease group name to plotting color.
-    reference_group : str
-        Label used in the x-axis title for the comparison baseline.
-    ax : matplotlib.axes.Axes
-        Axis on which the grouped bar plot is drawn.
-    legend_order : list of str, optional
-        Order of disease groups in plotting/legend. If None, uses sorted
-        disease names from ``df_bar``.
-    group_spacing : float, default 1.25
-        Vertical spacing between glycan groups. Values > 1 increase the
-        whitespace between glycans so grouped disease bars are easier to
-        distinguish.
-
-    Returns
-    -------
-    matplotlib.axes.Axes
-        The axis with the rendered grouped disease-effect bars.
-    """
-    disease_groups = legend_order or sorted(df_bar['Disease'].unique())
-    glycan_order = df_bar['Glycan'].cat.categories.tolist()
-    n_glycans = len(glycan_order)
-    n_diseases = len(disease_groups)
-
-    bar_height = 0.8 / n_diseases
-    base_positions = np.arange(n_glycans, dtype=float) * group_spacing
-    glycan_to_y = {g: y for g, y in zip(glycan_order, base_positions)}
-
-    for d_idx, disease in enumerate(disease_groups):
-        sub = df_bar[df_bar['Disease'] == disease].copy()
-        offset = (d_idx - (n_diseases - 1) / 2) * bar_height
-        y_positions = [glycan_to_y[g] + offset for g in sub['Glycan']]
-
-        sig = sub['Significant'].values
-        colors = [
-            disease_colors[disease] if s else 'white'
-            for s in sig
-        ]
-        edge_colors = [disease_colors[disease]] * len(sub)
-
-        bars = ax.barh(
-            y_positions,
-            sub['EffectSize'].values,
-            height=bar_height * 0.9,
-            color=colors,
-            edgecolor=edge_colors,
-            linewidth=1.2,
-            zorder=3,
-        )
-
-        # Keep non-significant bars visible with white fill + hatch.
-        for bar, s in zip(bars, sig):
-            bar.set_alpha(0.7)
-            if not s:
-                bar.set_hatch('///')
-                bar.set_linewidth(1.0)
-
-        handles = [
-            Patch(facecolor=disease_colors[d], edgecolor=disease_colors[d], label=d)
-            for d in disease_groups
-        ]
-        ax.legend(handles=handles, fontsize='small', frameon=False, loc='lower right')
-
-    ax.axvline(0, color='black', linestyle='--', linewidth=1, zorder=2)
-
-    ax.set_yticks(base_positions)
-    ax.set_yticklabels(glycan_order, fontsize='small')
-    ax.invert_yaxis()
-    ax.set_xlabel(f"Disease effect vs. {reference_group} (at age 40)")
-    ax.set_ylabel("")
-
-    ax.grid(axis='x', alpha=0.3, zorder=1)
-
-    return ax
-
-
-def analyze_disease_main_effects(df_compare, alpha, reference_group='Reference', correction_method='fdr_bh', disease_colors=None):
-    """
-    Core function to analyze and prepare disease effect plots.
-    
-    Parameters:
-    -----------
-    df_compare : DataFrame
-        Comparison dataframe with columns: param, est_fixed, pval_fixed_adj
-    alpha : float
-        Significance threshold (FDR)
-    reference_group : str
-        Name of reference group (e.g., 'HC', 'Non-IBD')
-    correction_method : str
-        Method for multiple testing correction ('fdr_bh')
-    disease_colors : dict, optional
-        Custom color mapping. If None, uses defaults.
-    
-    Returns:
-    --------
-    df_volcano : DataFrame
-        Volcano plot data
-    df_bar : DataFrame
-        Bar plot data
-    fdr_line : float
-        FDR threshold line position
-    disease_colors : dict
-        Color mapping used
-    reference_group : str
-        Reference group name
-    """
-    df_volcano, fdr_line, disease_groups_volcano = prepare_volcano_data(df_compare, alpha, correction_method)
-    df_bar, disease_groups_bar = prepare_barplot_data(df_compare, alpha, correction_method)
-
-    disease_groups = sorted(set(disease_groups_volcano) | set(disease_groups_bar))
-
-    print("=" * 80)
-    print("DISEASE EFFECTS ANALYSIS")
-    print("=" * 80)
-    print(f"\nReference group: {reference_group}")
-    print(f"Comparison groups: {', '.join(disease_groups)}")
-    print(f"FDR threshold: {alpha:.4f}")
-    print(f"\nColors assigned:")
-    for disease, color in disease_colors.items():
-        print(f"  {disease}: {color}")
-
-    print(f"\nVolcano plot:")
-    for disease in disease_groups:
-        n_sig = (df_volcano['Disease'] == disease) & df_volcano['Significant']
-        print(f"  {disease}: {n_sig.sum()} significant glycans")
-
-    print(f"\nBar plot:")
-    for disease in disease_groups:
-        n_sig = (df_bar['Disease'] == disease) & df_bar['Significant']
-        print(f"  {disease}: {n_sig.sum()} significant glycans")
-    
-    print("=" * 80)
-    
-    return df_volcano, df_bar, fdr_line, disease_colors, reference_group
-
-def prepare_interaction_data(results_fixed, df_compare, correction_method='fdr_bh'):
-    """
-    Prepare data for disease interaction plots.
-    
-    Parameters:
-    -----------
-    results_fixed : dict
-        Dictionary of OLS results {glycan: model}
-    df_compare : DataFrame
-        Comparison dataframe with columns: glycan, param, sig_fixed, pval_fixed_adj
-    correction_method : str
-        Method for multiple testing correction ('fdr_bh')
-
-    Returns:
-    --------
-    df_int : DataFrame
-        Interaction data with columns: Glycan, Disease, Interaction, Estimate, 
-        SE, P_value, Significant, CI_lower, CI_upper
-    disease_groups : list
-        Detected disease groups
-    """
-    interaction_data = []
-    
-    for glycan, ols in results_fixed.items():
-        for param in ols.params.index:
-            # Interaction terms only: ":" marks a patsy interaction.
-            if param.startswith("C(DISEASE") and ":" in param:
-                sig_mask = (df_compare['glycan'] == glycan) & (df_compare['param'] == param)
-                if sig_mask.any():
-                    if correction_method == 'fdr_bh':
-                        sig_fixed_col = 'sig_fixed_bh'
-                        pval_adj_col = 'pval_fixed_adj_bh'
-                    elif correction_method == 'fdr_by':
-                        sig_fixed_col = 'sig_fixed_by'
-                        pval_adj_col = 'pval_fixed_adj_by'
-                    sig = df_compare.loc[sig_mask, sig_fixed_col].item()
-                    pval = df_compare.loc[sig_mask, pval_adj_col].item()
-                else:
-                    sig = False
-                    pval = 1.0
-                
-                if ":Age" in param:
-                    interaction_type = "Age"
-                elif ":C(Sex" in param:
-                    interaction_type = "Sex"
-                else:
-                    continue
-                
-                # patsy contrast encoding: C(DISEASE)[T.CD] -> 'CD'.
-                disease = param.split("[T.")[1].split("]")[0]
-                
-                interaction_data.append({
-                    'Glycan': glycan,
-                    'Disease': disease,
-                    'Interaction': interaction_type,
-                    'Parameter': param,
-                    'Estimate': ols.params[param],
-                    'SE': ols.bse[param],
-                    'P_value': pval,
-                    'Significant': bool(sig)
-                })
-    
-    df_int = pd.DataFrame(interaction_data)
-
-    glycan_order = sorted(df_int['Glycan'].unique(), key=natural_sort_key)
-    df_int['Glycan'] = pd.Categorical(
-        df_int['Glycan'], 
-        categories=glycan_order, 
-        ordered=True
+    percentage = preprocess_linear_modeling(
+        frame.copy(), disease_cat=list(disease_order), center_age=True
     )
-    df_int = df_int.sort_values(['Interaction', 'Glycan'])
-
-    df_int['CI_lower'] = df_int['Estimate'] - 1.96 * df_int['SE']
-    df_int['CI_upper'] = df_int['Estimate'] + 1.96 * df_int['SE']
-
-    disease_groups = sorted(df_int['Disease'].unique())
-    
-    return df_int, disease_groups
-
-def plot_interaction_lollipop(df_int, interaction_type, disease_colors, ax, legend_order=None):
-    """
-    Plot lollipop plot for a specific interaction type (Age or Sex).
-    
-    Parameters:
-    -----------
-    df_int : DataFrame
-        Interaction data from prepare_interaction_data()
-    interaction_type : str
-        'Age' or 'Sex'
-    disease_colors : dict
-        Mapping of disease -> color
-    ax : matplotlib axis
-        Axis to plot on
-    legend_order : list, optional
-        Ordered list of disease names for legend display.
-        If None, uses sorted disease order.
-    
-    Returns:
-    --------
-    ax : matplotlib axis
-    """
-    df_subset = df_int[df_int['Interaction'] == interaction_type].copy()
-
-    # Reversed: matplotlib draws y-axis bottom-to-top, GP1 should render at top.
-    glycan_order = df_subset['Glycan'].cat.categories.tolist()
-    glycan_order_reversed = list(reversed(glycan_order))
-    glycan_positions = {g: i for i, g in enumerate(glycan_order_reversed)}
-    
-    disease_groups = sorted(df_subset['Disease'].unique())
-    n_diseases = len(disease_groups)
-    
-    # Vertical offset so multiple diseases don't overplot on the same glycan row.
-    if n_diseases == 1:
-        offsets = {disease_groups[0]: 0}
-    elif n_diseases == 2:
-        offsets = {disease_groups[0]: 0.15, disease_groups[1]: -0.15}
-    else:
-        offset_range = 0.3
-        offset_step = offset_range / (n_diseases - 1) if n_diseases > 1 else 0
-        offsets = {
-            disease: offset_range/2 - i*offset_step 
-            for i, disease in enumerate(disease_groups)
+    clr = frame.copy()
+    clr[features] = clr_values
+    clr = preprocess_linear_modeling(
+        clr, disease_cat=list(disease_order), center_age=True
+    )
+    contract_summary = pd.DataFrame(
+        {
+            "Contract": [
+                "Samples",
+                "Peaks",
+                "Closed row-sum range",
+                "Maximum absolute CLR row sum",
+                "CLR gamma",
+            ],
+            "Observed": [
+                len(frame),
+                len(features),
+                f"{row_sums.min():.8f}-{row_sums.max():.8f}",
+                f"{np.abs(clr_row_sums).max():.3g}",
+                "0 (deterministic)",
+            ],
         }
-    
-    legend_entries = {}
-    
-    for disease in disease_groups:
-        df_disease = df_subset[df_subset['Disease'] == disease]
-        offset = offsets[disease]
-
-        sig_mask = df_disease['Significant']
-
-        # Drawn first (low zorder) so significant points render on top.
-        if (~sig_mask).any():
-            df_nonsig = df_disease[~sig_mask]
-            y_nonsig = [glycan_positions[g] + offset for g in df_nonsig['Glycan']]
-
-            ax.hlines(y_nonsig, df_nonsig['CI_lower'], df_nonsig['CI_upper'],
-                     color=disease_colors[disease], linewidth=0.8, alpha=0.15, zorder=1)
-            ax.scatter(df_nonsig['Estimate'], y_nonsig,
-                      facecolors='white', edgecolors=disease_colors[disease],
-                      s=60, zorder=1, linewidth=1, alpha=0.2)
-
-        if sig_mask.any():
-            df_sig = df_disease[sig_mask]
-            y_sig = [glycan_positions[g] + offset for g in df_sig['Glycan']]
-
-            ax.hlines(y_sig, df_sig['CI_lower'], df_sig['CI_upper'],
-                     color=disease_colors[disease], linewidth=2.5, alpha=0.9, zorder=3)
-            ax.scatter(df_sig['Estimate'], y_sig,
-                      color=disease_colors[disease], s=100, zorder=4,
-                      edgecolors='white', linewidth=2)
-
-            legend_entries[disease] = Line2D([0], [0], marker='o', color='w',
-                                            markerfacecolor=disease_colors[disease], markersize=8,
-                                            markeredgecolor='white', markeredgewidth=1.5,
-                                            label=f'{disease}')
-    
-    ax.axvline(0, color='black', linestyle='--', linewidth=1, alpha=0.5, zorder=2)
-
-    ax.set_yticks(range(len(glycan_order)))
-    ax.set_yticklabels(glycan_order_reversed)
-    
-    ax.set_xlabel('Change in disease effect per year of age (β)')
-    ax.set_title(f'Disease × {interaction_type} Interaction')
-    ax.grid(axis='x', alpha=0.3, zorder=0)
-
-    if legend_entries:
-        if legend_order is not None:
-            ordered_handles = [legend_entries[disease] for disease in legend_order 
-                              if disease in legend_entries]
-        else:
-            ordered_handles = list(legend_entries.values())
-        
-        ax.legend(handles=ordered_handles, fontsize='small', 
-                 loc='lower right', frameon=False)
-    
-    return ax
+    )
+    return AssociationRepresentations(percentage, clr, contract_summary)
 
 
-def analyze_disease_interactions(results_fixed, df_compare, alpha,
-                                 reference_group='Reference',
-                                 correction_method='fdr_bh',
-                                 disease_colors=None):
+def adjust_bh(
+    p_values: Sequence[float], *, alpha: float = 0.05
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply Benjamini-Hochberg without changing test families.
+
+    Parameters
+    ----------
+    p_values : sequence of float
+        Raw p-values from one prespecified multiplicity family.
+    alpha : float, optional
+        Family false-discovery-rate threshold.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        BH adjusted p-values and rejection indicators.
     """
-    Core function to analyze and prepare disease interaction plots.
-    
-    Parameters:
-    -----------
-    results_fixed : dict
-        Dictionary of OLS results {glycan: model}
-    df_compare : DataFrame
-        Comparison dataframe with columns: glycan, param, sig_fixed, pval_fixed_adj
-    alpha : float
-        Significance threshold
-    reference_group : str
-        Name of reference group (for reporting)
-    correction_method : str
-        Method for multiple testing correction ('fdr_bh' or 'fdr_by')
-    disease_colors : dict, optional
-        Custom color mapping. If None, uses defaults.
-    
-    Returns:
-    --------
-    df_int : DataFrame
-        Interaction data
-    disease_colors : dict
-        Color mapping used
-    reference_group : str
-        Reference group name
+    values = np.asarray(p_values, dtype=float)
+    if values.ndim != 1 or values.size == 0:
+        raise ValueError("p_values must be a non-empty one-dimensional sequence")
+    if not np.isfinite(values).all() or ((values < 0) | (values > 1)).any():
+        raise ValueError("p_values must be finite and lie in [0, 1]")
+    _, adjusted, _, _ = multipletests(values, alpha=alpha, method="fdr_bh")
+    return adjusted, adjusted < alpha
+
+
+def fit_association_models(
+    frame: pd.DataFrame,
+    response_cols: Sequence[str],
+    *,
+    formula_rhs: str = ASSOCIATION_FORMULA_RHS,
+    cov_type: str = "HC3",
+    alpha: float = 0.05,
+    term_prefixes: Sequence[str] = (
+        "C(DISEASE",
+        "Age",
+        "I(Age ** 2)",
+        "C(Sex",
+    ),
+) -> AssociationModelResults:
+    """Fit matched OLS models and adjust each coefficient family over peaks.
+
+    Each response uses the same sample rows, formula, and HC3 covariance
+    estimator. Multiplicity is controlled separately for each model term, so
+    the 24 peaks within a disease contrast form one prespecified family.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Prepared modeling frame with centered age and categorical metadata.
+    response_cols : sequence of str
+        Response peaks or balances to model.
+    formula_rhs : str, optional
+        Right-hand side shared by all models.
+    cov_type : str, optional
+        Statsmodels covariance estimator.
+    alpha : float, optional
+        BH false-discovery-rate threshold.
+    term_prefixes : sequence of str, optional
+        Model-term prefixes retained in the result table.
+
+    Returns
+    -------
+    AssociationModelResults
+        Fitted models and a tidy coefficient table containing 95% confidence
+        intervals, ``q_bh``, and ``significant_bh``.
     """
-    df_int, disease_groups = prepare_interaction_data(results_fixed, df_compare, correction_method)
+    responses = list(response_cols)
+    missing = [column for column in responses if column not in frame]
+    if missing:
+        raise KeyError(f"Association responses are missing: {missing}")
+    if not responses or len(responses) != len(set(responses)):
+        raise ValueError("response_cols must be non-empty and unique")
 
-    print("=" * 80)
-    print("DISEASE INTERACTIONS ANALYSIS")
-    print("=" * 80)
-    print(f"\nReference group: {reference_group}")
-    print(f"Disease groups: {', '.join(disease_groups)}")
-    print(f"FDR threshold: {alpha:.4f}")
-    print(f"\nColors assigned:")
-    for disease, color in disease_colors.items():
-        if disease in disease_groups:
-            print(f"  {disease}: {color}")
+    fits: dict[str, Any] = {}
+    records: list[dict[str, object]] = []
+    for response in responses:
+        fit = smf.ols(f"{response} ~ {formula_rhs}", data=frame).fit(cov_type=cov_type)
+        fits[response] = fit
+        records.extend(collect_model_terms(response, fit, prefixes=list(term_prefixes)))
 
-    for interaction_type in df_int['Interaction'].unique():
-        print(f"\n{interaction_type} Interactions:")
-        for disease in disease_groups:
-            df_subset = df_int[
-                (df_int['Interaction'] == interaction_type) & 
-                (df_int['Disease'] == disease)
-            ]
-            n_sig = df_subset['Significant'].sum()
-            n_total = len(df_subset)
-            print(f"  {disease}: {n_sig}/{n_total} significant glycans")
-            
-            if n_sig > 0:
-                top_effects = df_subset[df_subset['Significant']].nlargest(
-                    min(3, n_sig), 'Estimate', keep='all'
-                )
-                if len(top_effects) > 0:
-                    print(f"    Top positive effects:")
-                    for _, row in top_effects.iterrows():
-                        print(f"      {row['Glycan']}: β={row['Estimate']:.4f}, "
-                              f"p={row['P_value']:.2e}")
-    
-    print("=" * 80)
-    
-    return df_int
+    terms = pd.DataFrame(records)
+    terms["ci_lower"] = terms["est_fixed"] - 1.96 * terms["se_fixed"]
+    terms["ci_upper"] = terms["est_fixed"] + 1.96 * terms["se_fixed"]
+    terms["q_bh"] = np.nan
+    terms["significant_bh"] = False
+    for _, positions in terms.groupby("param", sort=False).groups.items():
+        adjusted, rejected = adjust_bh(
+            terms.loc[positions, "pval_fixed"].to_numpy(), alpha=alpha
+        )
+        terms.loc[positions, "q_bh"] = adjusted
+        terms.loc[positions, "significant_bh"] = rejected
+    return AssociationModelResults(fits=fits, terms=terms)
+
+
+def extract_disease_main_associations(terms: pd.DataFrame) -> pd.DataFrame:
+    """Return ordered HC-referenced disease main effects from a term table."""
+    required = {
+        "glycan",
+        "param",
+        "est_fixed",
+        "se_fixed",
+        "ci_lower",
+        "ci_upper",
+        "pval_fixed",
+        "q_bh",
+        "significant_bh",
+    }
+    missing = sorted(required.difference(terms.columns))
+    if missing:
+        raise KeyError(f"Association term table is missing columns: {missing}")
+    term_to_contrast = {
+        term: term.split("[T.", 1)[1].rstrip("]") + " vs HC"
+        for term in DISEASE_MAIN_TERMS
+    }
+    main = terms.loc[terms["param"].isin(DISEASE_MAIN_TERMS)].copy()
+    main["Contrast"] = main["param"].map(term_to_contrast)
+    order = [term_to_contrast[term] for term in DISEASE_MAIN_TERMS]
+    main["Contrast"] = pd.Categorical(main["Contrast"], order, ordered=True)
+    return main.sort_values(["Contrast", "glycan"]).reset_index(drop=True)
+
+
+def compare_association_representations(
+    percentage_terms: pd.DataFrame,
+    clr_terms: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compare matched percentage and deterministic CLR disease conclusions.
+
+    Returns a contrast-level concordance summary and peak-level paired details.
+    Coefficient magnitudes are retained on their native scales and are not
+    compared directly.
+    """
+    percentage = extract_disease_main_associations(percentage_terms)
+    clr = extract_disease_main_associations(clr_terms)
+    paired = percentage.merge(
+        clr,
+        on=["glycan", "param", "Contrast"],
+        suffixes=("_percentage", "_clr"),
+        validate="one_to_one",
+    )
+    paired["Direction concordant"] = np.sign(paired["est_fixed_percentage"]) == np.sign(
+        paired["est_fixed_clr"]
+    )
+    paired["Significance changed"] = (
+        paired["significant_bh_percentage"] != paired["significant_bh_clr"]
+    )
+
+    rows: list[dict[str, object]] = []
+    for contrast, subset in paired.groupby("Contrast", observed=True, sort=False):
+        percentage_sig = subset["significant_bh_percentage"]
+        clr_sig = subset["significant_bh_clr"]
+        changed = subset.loc[subset["Significance changed"], "glycan"]
+        rows.append(
+            {
+                "Contrast": str(contrast),
+                "Peaks": len(subset),
+                "Direction concordant": int(subset["Direction concordant"].sum()),
+                "TA discoveries": int(percentage_sig.sum()),
+                "CLR discoveries": int(clr_sig.sum()),
+                "Both": int((percentage_sig & clr_sig).sum()),
+                "TA only": int((percentage_sig & ~clr_sig).sum()),
+                "CLR only": int((~percentage_sig & clr_sig).sum()),
+                "Changed peaks": ", ".join(changed) if len(changed) else "None",
+            }
+        )
+    return pd.DataFrame(rows), paired
+
+
+def compute_logratio_balance(
+    frame: pd.DataFrame,
+    numerator_cols: Sequence[str],
+    denominator_cols: Sequence[str],
+    *,
+    name: str = "balance",
+) -> pd.Series:
+    """Compute a normalized log2 balance between two disjoint peak sets.
+
+    The balance is ``sqrt(rs / (r + s))`` times the log-ratio of geometric
+    means, where ``r`` and ``s`` are the numbers of numerator and denominator
+    peaks, respectively.
+    """
+    numerator = list(numerator_cols)
+    denominator = list(denominator_cols)
+    if not numerator or not denominator:
+        raise ValueError("Both balance peak sets must be non-empty")
+    if len(numerator) != len(set(numerator)) or len(denominator) != len(
+        set(denominator)
+    ):
+        raise ValueError("Balance peak sets must not contain duplicates")
+    overlap = sorted(set(numerator).intersection(denominator))
+    if overlap:
+        raise ValueError(f"Balance peak sets must be disjoint; overlap: {overlap}")
+    missing = [column for column in [*numerator, *denominator] if column not in frame]
+    if missing:
+        raise KeyError(f"Balance frame is missing columns: {missing}")
+    values = frame[[*numerator, *denominator]].to_numpy(dtype=float)
+    if not np.isfinite(values).all() or (values <= 0).any():
+        raise ValueError("Balance peaks must be finite and strictly positive")
+
+    r = len(numerator)
+    s = len(denominator)
+    normalization = np.sqrt(r * s / (r + s))
+    log_numerator = np.log2(frame[numerator].to_numpy(dtype=float)).mean(axis=1)
+    log_denominator = np.log2(frame[denominator].to_numpy(dtype=float)).mean(axis=1)
+    return pd.Series(
+        normalization * (log_numerator - log_denominator),
+        index=frame.index,
+        name=name,
+    )

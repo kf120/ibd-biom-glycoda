@@ -89,7 +89,9 @@ def test_prepare_similarity_representations_rejects_broken_closure(
         )
 
 
-def test_similarity_workflow_components_record_endpoint_semantics(similarity_frame):
+def test_similarity_workflow_components_record_diagnostic_comparison_semantics(
+    similarity_frame,
+):
     frame, features = similarity_frame
     representations = prepare_similarity_representations(
         frame,
@@ -100,7 +102,7 @@ def test_similarity_workflow_components_record_endpoint_semantics(similarity_fra
     geometry = compare_similarity_geometries(
         representations,
         features,
-        endpoint="case vs control",
+        diagnostic_comparison="case vs control",
         stratify_col="Cohort",
         cluster_col="Disease",
         stratum_order=["A", "B"],
@@ -108,7 +110,7 @@ def test_similarity_workflow_components_record_endpoint_semantics(similarity_fra
     inference = run_global_similarity_inference(
         representations,
         features,
-        endpoint="case vs control",
+        diagnostic_comparison="case vs control",
         term="Disease",
         covariates=["Age", "Sex", "Cohort"],
         blocks="Cohort",
@@ -117,10 +119,10 @@ def test_similarity_workflow_components_record_endpoint_semantics(similarity_fra
     )
 
     assert set(geometry.metrics["Representation"]) == {
-        "Relative abundance",
+        "TA",
         "Deterministic CLR (Aitchison)",
     }
-    assert set(geometry.metrics["Endpoint"]) == {"case vs control"}
+    assert set(geometry.metrics["Diagnostic comparison"]) == {"case vs control"}
     assert list(geometry.clr_ordination) == ["A", "B"]
     for cohort in ["A", "B"]:
         expected_index = frame.index[frame["Cohort"] == cohort]
@@ -128,7 +130,7 @@ def test_similarity_workflow_components_record_endpoint_semantics(similarity_fra
             geometry.clr_ordination[cohort][0].index,
             expected_index,
         )
-    assert inference["Endpoint"] == "case vs control"
+    assert inference["Diagnostic comparison"] == "case vs control"
     assert inference["PERMANOVA df"] == "1, 7"
     assert inference["p-value resolution"] == 0.05
 

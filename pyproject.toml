@@ -5,11 +5,8 @@ description = "Analysis of IgG N-glycomics for IBD biomarker discovery"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "adjusttext>=1.3.0",
     "glycowork>=1.9.0",
     "ipykernel>=7.1.0",
-    "pip>=25.3",
-    "pytest>=9.1.1",
     "threadpoolctl>=3.6.0",
     "xgboost>=3.1.1",
 ]
@@ -17,3 +14,32 @@ dependencies = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.0",
+    "pytest>=9.1.1",
+    "ruff>=0.16.10",
+]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+# Notebooks are cleaned when they are restructured; diagnostic comparison notebooks come from a template.
+extend-exclude = ["notebooks"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "RUF"]
+# Typographic en dash and multiplication sign in display labels.
+allowed-confusables = ["–", "×", "−", "ρ"]
+
+[tool.ruff.lint.per-file-ignores]
+# Star re-exports define the public namespace; their order decides which name wins.
+"__init__.py" = ["F401", "F403", "I001"]
+# The script puts the project root on sys.path before importing the package.
+"scripts/*" = ["E402"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+files = ["ibd_biom_glycoda"]

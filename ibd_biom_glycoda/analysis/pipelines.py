@@ -1,465 +1,283 @@
-# -*- coding: utf-8 -*-
 """
 @author: Kostis Flevaris
 """
 
-import numpy as np
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
 
+import numpy as np
+import pandas as pd
 from sklearn.linear_model import LogisticRegression
-from xgboost import XGBClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import RobustScaler
+from xgboost import XGBClassifier
 
+from ibd_biom_glycoda.analysis.association import compute_logratio_balance
+from ibd_biom_glycoda.data.glycan_traits import (
+    AGALACTOSYLATED_PEAKS,
+    GALACTOSYLATED_PEAKS,
+)
+from ibd_biom_glycoda.data.splits import SplitData
 from ibd_biom_glycoda.utils.helpers import seed_everything
-from ibd_biom_glycoda.data.dataset import UNKNOWN_COHORT_INDEX, UNKNOWN_COHORT_LABEL
+
+PREDICTOR_SETS = ("demographic", "gp", "gp_demographic")
+"""Predictor sets for the matched ablation: age and sex only, glycan peaks
+only, or both. The labels match the ``predictor_set`` assessment column."""
+
+SEX_GALACTOSYLATION_PREDICTOR_SET = "gp_demographic_sex_galactosylation"
+"""GP+demographic features plus one sex-by-galactosylation interaction."""
+
+EXTENDED_PREDICTOR_SETS = (SEX_GALACTOSYLATION_PREDICTOR_SET,)
+"""Predictor sets outside the ablation grid. Each is fitted only where its
+comparison has been declared, so it is not part of ``PREDICTOR_SETS``."""
 
 
-def combine_features_with_covariates(X, Z):
-    """
-    Concatenate primary features with covariates.
-    
-    Parameters
-    ----------
-    X : array-like
-        Primary features
-    Z : array-like
-        Covariates
-        
-    Returns
-    -------
-    ndarray
-        Concatenated features
-    """
-    return np.concatenate([X, Z], axis=1)
-
-
-def create_demographic_subgroup_names(age_ranges, cohort_locations):
-    """
-    Create human-readable names for demographic subgroups.
-    
-    Parameters
-    ----------
-    age_ranges : array-like
-        Age bin boundaries
-    cohort_locations : array-like
-        Cohort location identifiers
-        
-    Returns
-    -------
-    dict
-        Dictionary with 'age', 'sex', and 'location' keys mapping to name dictionaries
-    """
-    age_names = {}
-    for i in range(len(age_ranges) - 1):
-        if i == 0:
-            age_names[i] = f"<{int(age_ranges[i+1])}"
-        elif i < len(age_ranges) - 2:
-            age_names[i] = f"{int(age_ranges[i])}-{int(age_ranges[i+1])}"
-        else:
-            age_names[i] = f">{int(age_ranges[i])}"
-
-    sex_names = {0: 'M', 1: 'F'}
-    
-    # Location names. ``extract_cohort_features`` returns a flat list of category
-    # names; a nested single-element list is also accepted for backwards
-    # compatibility. Indexing ``cohort_locations[0]`` unconditionally would iterate
-    # the characters of the first cohort name when given the flat form.
-    if len(cohort_locations) > 0 and isinstance(cohort_locations[0], (list, tuple, np.ndarray)):
-        flat_locations = list(cohort_locations[0])
-    else:
-        flat_locations = list(cohort_locations)
-    location_names = {i: loc for i, loc in enumerate(flat_locations)}
-    # Rows whose cohort was unseen by the encoder (the held-out cohort under
-    # handle_unknown='ignore') carry an all-zero one-hot and are labelled
-    # explicitly rather than being folded into the first training cohort.
-    location_names[UNKNOWN_COHORT_INDEX] = UNKNOWN_COHORT_LABEL
-    
-    return {
-        'age': age_names,
-        'sex': sex_names,
-        'location': location_names
-    }
-
-
-def build_results_dict(estimator, preprocessor, data, predictions, metadata):
-    """
-    Collect model artefacts, predictions, and metadata in one dict.
-
-    Parameters
-    ----------
-    estimator : estimator
-        Trained model instance.
-    preprocessor : transformer
-        Fitted preprocessing pipeline.
-    data : dict
-        Original data splits used during training and evaluation.
-    predictions : dict
-        Uncalibrated probability outputs.
-    metadata : dict
-        Supporting metadata such as age ranges and locations.
-
-    Returns
-    -------
-    dict
-        Aggregated experiment results.
-    """
-    return {
-        'model': estimator,
-        'processor': preprocessor,
-
-        'train_true': np.array(data['train']['y']),
-        'train_pred': np.array(predictions['train']),
-
-        'val_in_true': np.array(data['val_in']['y']),
-        'val_in_pred': np.array(predictions['val_in']),
-
-        'test_in_true': np.array(data['test_in']['y']),
-        'test_in_pred': np.array(predictions['test_in']),
-        'test_out_true': np.array(data['test_out']['y']),
-        'test_out_pred': np.array(predictions['test_out']),
-
-        # Retained for post-hoc subgroup metrics.
-        'Z_train_bin': data['train']['Z_bin'],
-        'V_train': data['train']['V'],
-        'Z_val_in_bin': data['val_in']['Z_bin'],
-        'V_val_in': data['val_in']['V'],
-        'Z_test_in_bin': data['test_in']['Z_bin'],
-        'V_test_in': data['test_in']['V'],
-        'Z_test_out_bin': data['test_out']['Z_bin'],
-        'V_test_out': data['test_out']['V'],
-
-        'age_ranges': metadata['age_ranges'],
-        'cohort_locations': metadata['cohort_locations'],
-    }
-
-def unpack_train_data(data_dict):
-    """Return training split from the raw data dictionary."""
-    return {
-        'X': data_dict['X_train'],
-        'Z': data_dict['Z_train'],
-        'Z_bin': data_dict['Z_train_bin'],
-        'y': data_dict['y_train'],
-        'V': data_dict['V_train']
-    }
-
-
-def unpack_validation_data(data_dict):
-    """Return validation split if present in the raw data dictionary."""    
-    return {
-        'X': data_dict['X_val_in'],
-        'Z': data_dict['Z_val_in'],
-        'Z_bin': data_dict['Z_val_in_bin'],
-        'y': data_dict['y_val_in'],
-        'V': data_dict['V_val_in']
-    }
-
-
-def unpack_test_in_data(data_dict):
-    """Return in-sample test split from the raw data dictionary."""
-    return {
-        'X': data_dict['X_test_in'],
-        'Z': data_dict['Z_test_in'],
-        'Z_bin': data_dict['Z_test_in_bin'],
-        'y': data_dict['y_test_in'],
-        'V': data_dict['V_test_in']
-    }
-
-
-def unpack_test_out_data(data_dict):
-    """Return out-of-sample test split from the raw data dictionary."""
-    return {
-        'X': data_dict['X_test_out'],
-        'Z': data_dict['Z_test_out'],
-        'Z_bin': data_dict['Z_test_out_bin'],
-        'y': data_dict['y_test_out'],
-        'V': data_dict['V_test_out']
-    }
-
-
-def unpack_metadata(data_dict):
-    """Return metadata entries from the raw data dictionary."""
-    return {
-        'age_ranges': data_dict['age_ranges'],
-        'cohort_locations': data_dict['cohort_locations'],
-        'ohe_cohort': data_dict.get('ohe_cohort'),
-        'scaler': data_dict.get('scaler'),
-        'GP_cols': data_dict.get('GP_cols')
-    }
-
-
-def preprocess_all_splits(preprocessor, train_X, val_in_X, test_in_X, test_out_X):
-    """
-    Fit the preprocessor on training data and transform every split.
-
-    Parameters
-    ----------
-    preprocessor : transformer
-        Preprocessing pipeline with ``fit`` and ``transform``.
-    train_X : array-like
-        Training features.
-    val_in_X : array-like or None
-        Validation features, if available.
-    test_in_X : array-like
-        In-sample test features.
-    test_out_X : array-like
-        Out-of-sample test features.
-
-    Returns
-    -------
-    dict
-        Preprocessed feature arrays keyed by split name.
-    """
-    preprocessor.fit(train_X)
-    
-    result = {
-        'train': preprocessor.transform(train_X),
-        'val_in': preprocessor.transform(val_in_X),
-        'test_in': preprocessor.transform(test_in_X),
-        'test_out': preprocessor.transform(test_out_X)
-    }
-    
-    return result
-
-
-def augment_with_covariates(X_preprocessed, train_Z, val_in_Z, test_in_Z, test_out_Z):
-    """
-    Append covariates to preprocessed features for each split.
-
-    Parameters
-    ----------
-    X_preprocessed : dict
-        Transformed features keyed by split name.
-    train_Z : array-like
-        Training covariates.
-    val_in_Z : array-like or None
-        Validation covariates, if available.
-    test_in_Z : array-like
-        In-sample test covariates.
-    test_out_Z : array-like
-        Out-of-sample test covariates.
-
-    Returns
-    -------
-    dict
-        Feature matrices augmented with covariates.
-    """
-    result = {
-        'train': np.concatenate([X_preprocessed['train'], train_Z], axis=1),
-        'val_in': np.concatenate([X_preprocessed['val_in'], val_in_Z], axis=1),
-        'test_in': np.concatenate([X_preprocessed['test_in'], test_in_Z], axis=1),
-        'test_out': np.concatenate([X_preprocessed['test_out'], test_out_Z], axis=1)
-    }
-    
-    return result
-
-
-def fit_and_predict(estimator, X_train, y_train, X_val_in, y_val_in, X_test_in, X_test_out, sample_weight=None):
-    """
-    Train the estimator and return probability predictions per split.
-
-    Parameters
-    ----------
-    estimator : estimator
-        Model supporting ``fit`` and ``predict_proba``.
-    X_train : array-like
-        Training features.
-    y_train : array-like
-        Training labels.
-    X_val_in : array-like or None
-        Validation features, if available.
-    y_val_in : array-like or None
-        Validation labels, if available.
-    X_test_in : array-like
-        In-sample test features.
-    X_test_out : array-like
-        Out-of-sample test features.
-    sample_weight : array-like, optional
-        Sample weights for the training data.
-
-    Returns
-    -------
-    dict
-        Probability predictions keyed by split name.
-    """
-    is_xgboost = isinstance(estimator, XGBClassifier)
-
-    if is_xgboost:
-        fit_params = {}
-
-        if sample_weight is not None:
-            fit_params['sample_weight'] = sample_weight
-
-        # eval_set enables XGBoost early stopping and training-progress monitoring.
-        if X_val_in is not None and y_val_in is not None:
-            fit_params['eval_set'] = [(X_train, y_train), (X_val_in, y_val_in)]
-            fit_params['verbose'] = False
-        
-        estimator.fit(X_train, y_train, **fit_params)
-    
-    else:
-        if sample_weight is not None:
-            estimator.fit(X_train, y_train, sample_weight=sample_weight)
-        else:
-            estimator.fit(X_train, y_train)
-
-    predictions = {
-        'train': estimator.predict_proba(X_train),
-        'val_in': estimator.predict_proba(X_val_in),
-        'test_in': estimator.predict_proba(X_test_in),
-        'test_out': estimator.predict_proba(X_test_out)
-    }
-    
-    return predictions
-
-
-def preprocess_fold_data(preprocessor, data_dict, seed, include_covariates=True):
-    """
-    Preprocess one fold for reuse across estimators.
-
-    Parameters
-    ----------
-    preprocessor : transformer
-        Preprocessing pipeline applied prior to modelling.
-    data_dict : dict
-        Raw data splits and metadata.
-    seed : int
-        Random seed for reproducibility.
-    include_covariates : bool, default=True
-        Whether to append covariates to feature matrices.
-
-    Returns
-    -------
-    dict
-        Bundle consumed by :func:`fit_pipeline_experiment`: ``data``,
-        ``metadata``, ``sample_weights``, ``preprocessor``, and
-        ``X_final`` (preprocessed, covariate-augmented features).
-    """
-    seed_everything(seed)
-
-    use_sample_weights = data_dict.get('use_sample_weights', True)
-
-    data = {
-        'train': unpack_train_data(data_dict),
-        'val_in': unpack_validation_data(data_dict),
-        'test_in': unpack_test_in_data(data_dict),
-        'test_out': unpack_test_out_data(data_dict)
-    }
-    metadata = unpack_metadata(data_dict)
-
-    # Consumed by fit_and_predict, below.
-    sample_weights = {
-        'train': data_dict.get('sample_weights_train') if use_sample_weights else None,
-        'val_in': data_dict.get('sample_weights_val_in') if use_sample_weights else None,
-        'test_in': data_dict.get('sample_weights_test_in') if use_sample_weights else None,
-        'test_out': data_dict.get('sample_weights_test_out') if use_sample_weights else None
-    }
-
-    X_preprocessed = preprocess_all_splits(
-        preprocessor,
-        train_X=data['train']['X'],
-        val_in_X=data['val_in']['X'],
-        test_in_X=data['test_in']['X'],
-        test_out_X=data['test_out']['X']
-    )
-
-    # Pass arrays to estimators to avoid invalid pandas feature names.
-    for split_name, split_matrix in X_preprocessed.items():
-        if hasattr(split_matrix, "to_numpy"):
-            X_preprocessed[split_name] = split_matrix.to_numpy()
-        else:
-            X_preprocessed[split_name] = np.asarray(split_matrix)
-
-    if include_covariates:
-        X_final = augment_with_covariates(
-            X_preprocessed,
-            train_Z=data['train']['Z'],
-            val_in_Z=data['val_in']['Z'],
-            test_in_Z=data['test_in']['Z'],
-            test_out_Z=data['test_out']['Z']
+def validate_predictor_set(predictor_set):
+    """Raise ``ValueError`` unless ``predictor_set`` is a registered predictor set."""
+    known = (*PREDICTOR_SETS, *EXTENDED_PREDICTOR_SETS)
+    if predictor_set not in known:
+        raise ValueError(
+            f"Unsupported predictor_set {predictor_set!r}; choose from {known}."
         )
-    else:
-        X_final = X_preprocessed
-
-    return {
-        'data': data,
-        'metadata': metadata,
-        'sample_weights': sample_weights,
-        'preprocessor': preprocessor,
-        'X_final': X_final,
-    }
 
 
-def fit_pipeline_experiment(prepared, estimator, seed):
-    """
-    Fit one estimator on already-preprocessed fold data and evaluate it.
+def _standardize_with_training_statistics(values, name):
+    train = values["train"]
+    mean, sd = float(np.mean(train)), float(np.std(train, ddof=1))
+    if not np.isfinite(sd) or sd <= 0:
+        raise ValueError(f"{name} has no variation in the training split.")
+    return {split: (split_values - mean) / sd for split, split_values in values.items()}
+
+
+def sex_galactosylation_interaction(X_by_split, Z_by_split):
+    """Return the female-by-galactosylation interaction column for each split.
+
+    The agalactosylated-versus-galactosylated balance (the association
+    module's peak groups) is computed from each split's raw GP abundances and
+    standardized with the training split's mean and SD. It is multiplied by
+    the female indicator, column 0 of ``Z`` (1 = F, 0 = M), and the product is
+    standardized again with training statistics, so the column enters the
+    penalized fit on the scale of the other features. Only the training split
+    sets any statistic. With the balance's main effect carried by the GP
+    features, the column lets the galactosylation slope differ for women.
 
     Parameters
     ----------
-    prepared : dict
-        Output of :func:`preprocess_fold_data`, shared across every
-        estimator fit on the same fold.
-    estimator : estimator
-        Model trained within the experiment.
-    seed : int
-        Random seed applied before fitting.
+    X_by_split : dict
+        Raw GP abundances (DataFrames with peak columns) keyed by split, with
+        a ``'train'`` entry.
+    Z_by_split : dict
+        Covariate matrices keyed by the same splits; column 0 is recorded sex.
 
     Returns
     -------
     dict
-        Complete experiment results including predictions and metadata.
+        One ``(n, 1)`` array per split.
+
+    Raises
+    ------
+    TypeError
+        If a GP split has no peak column names.
+    ValueError
+        If the sex column is not 0/1, or the balance or the product does not
+        vary in the training split.
     """
-    seed_everything(seed)
+    balances = {}
+    female = {}
+    for split, X in X_by_split.items():
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError(
+                "The interaction needs GP abundances with peak column names."
+            )
+        balances[split] = compute_logratio_balance(
+            X, AGALACTOSYLATED_PEAKS, GALACTOSYLATED_PEAKS
+        ).to_numpy(dtype=float)
+        sex = np.asarray(Z_by_split[split], dtype=float)[:, 0]
+        if not np.isin(sex, (0.0, 1.0)).all():
+            raise ValueError("Column 0 of Z must be the 0/1 sex indicator.")
+        female[split] = sex
+    standardized = _standardize_with_training_statistics(
+        balances, "The galactosylation balance"
+    )
+    products = {split: female[split] * standardized[split] for split in standardized}
+    interaction = _standardize_with_training_statistics(products, "The interaction")
+    return {split: values.reshape(-1, 1) for split, values in interaction.items()}
 
-    data = prepared['data']
-    X_final = prepared['X_final']
-    sample_weights = prepared['sample_weights']
 
-    predictions = fit_and_predict(
-        estimator,
-        X_train=X_final['train'],
-        y_train=data['train']['y'],
-        X_val_in=X_final['val_in'],
-        y_val_in=data['val_in']['y'],
-        X_test_in=X_final['test_in'],
-        X_test_out=X_final['test_out'],
-        sample_weight=sample_weights['train']
+PARTICIPANT_FIELDS = ("participant_id", "age", "age_group", "sex")
+"""Unscaled evaluation metadata carried into the results for every split."""
+
+
+def split_result_keys(split: str) -> tuple[str, ...]:
+    """Return the result keys holding one entry per participant of ``split``.
+
+    These flat keys are the result contract read by the evaluation modules.
+    ``{split}_fold_id`` is added by ``loco_cv.process_one_loco_run``.
+    """
+    return (
+        f"{split}_true",
+        f"{split}_pred",
+        f"{split}_fold_id",
+        f"Z_{split}_bin",
+        f"V_{split}",
+        *(f"{field}_{split}" for field in PARTICIPANT_FIELDS),
     )
 
-    return build_results_dict(
-        estimator=estimator,
-        preprocessor=prepared['preprocessor'],
-        data=data,
-        predictions=predictions,
-        metadata=prepared['metadata'],
-    )
 
+@dataclass(frozen=True)
+class PreparedFold:
+    """One fold's splits and the feature matrices its estimators are fitted on.
 
-def run_pipeline_experiment(preprocessor, estimator, data_dict, seed, include_covariates=True):
+    ``features`` holds one array per split. ``preprocessor`` is the fitted GP
+    preprocessor, or ``None`` for the demographic predictor set.
     """
-    Execute preprocessing, model fitting, validation, and evaluation.
 
-    Combine fold preprocessing and fitting for one estimator.
+    splits: Mapping[str, SplitData]
+    features: dict[str, np.ndarray]
+    preprocessor: Any
+    sample_weights_train: np.ndarray | None
+
+
+def build_results_dict(
+    estimator: Any,
+    preprocessor: Any,
+    splits: Mapping[str, SplitData],
+    predictions: Mapping[str, np.ndarray],
+) -> dict[str, Any]:
+    """
+    Collect a fitted fold's model, predictions, and per-split metadata.
+
+    Returns
+    -------
+    dict
+        The :func:`split_result_keys` of every split except ``fold_id``, plus
+        ``model``, ``processor``, and the held-out inputs ``X_test_out`` and
+        ``Z_test_out``.
+    """
+    result: dict[str, Any] = {"model": estimator, "processor": preprocessor}
+    for name, split in splits.items():
+        result[f"{name}_true"] = np.array(split.y)
+        result[f"{name}_pred"] = np.array(predictions[name])
+        result[f"Z_{name}_bin"] = split.Z_bin
+        result[f"V_{name}"] = split.V
+        for field in PARTICIPANT_FIELDS:
+            result[f"{field}_{name}"] = np.asarray(getattr(split, field))
+    # Held-out inputs, so the fitted fold can re-predict perturbed
+    # compositions. Every fold shares the same objects; nothing is copied.
+    result["X_test_out"] = splits["test_out"].X
+    result["Z_test_out"] = splits["test_out"].Z
+    return result
+
+
+def _as_array(values: Any) -> np.ndarray:
+    return values.to_numpy() if hasattr(values, "to_numpy") else np.asarray(values)
+
+
+def preprocess_fold_data(
+    preprocessor: Any,
+    splits: Mapping[str, SplitData],
+    seed: int,
+    predictor_set: str = "gp_demographic",
+    sample_weights_train: np.ndarray | None = None,
+) -> PreparedFold:
+    """
+    Build one fold's estimator features, for reuse across estimators.
 
     Parameters
     ----------
     preprocessor : transformer
-        Preprocessing pipeline applied prior to modelling.
-    estimator : estimator
-        Model trained within the experiment.
-    data_dict : dict
-        Raw data splits and metadata.
+        GP preprocessor, fitted here on the training split's ``X``.
+    splits : mapping of str to SplitData
+        The fold's splits, including ``'train'``.
     seed : int
-        Random seed for reproducibility.
-    include_covariates : bool, default=True
-        Whether to append covariates to feature matrices.
+        Random seed applied before fitting the preprocessor.
+    predictor_set : str, default='gp_demographic'
+        Features passed to the estimator: one of ``PREDICTOR_SETS`` or
+        ``EXTENDED_PREDICTOR_SETS``. ``'demographic'`` uses age and sex
+        alone, so ``preprocessor`` is neither fitted nor applied.
+        ``SEX_GALACTOSYLATION_PREDICTOR_SET`` appends
+        :func:`sex_galactosylation_interaction` to the GP+demographic features.
+    sample_weights_train : array-like, optional
+        Training weights, or ``None`` for an unweighted fit.
+
+    Raises
+    ------
+    ValueError
+        If ``predictor_set`` is not registered.
+    """
+    validate_predictor_set(predictor_set)
+    seed_everything(seed)
+
+    if predictor_set == "demographic":
+        # The GP preprocessor is irrelevant here; fitting it could only
+        # consume random state and change nothing the estimator sees.
+        features = {
+            name: np.asarray(split.Z, dtype=float) for name, split in splits.items()
+        }
+        return PreparedFold(splits, features, None, sample_weights_train)
+
+    preprocessor.fit(splits["train"].X)
+    # Pass arrays to estimators to avoid invalid pandas feature names.
+    features = {
+        name: _as_array(preprocessor.transform(split.X))
+        for name, split in splits.items()
+    }
+
+    if predictor_set in ("gp_demographic", SEX_GALACTOSYLATION_PREDICTOR_SET):
+        features = {
+            name: np.concatenate([features[name], split.Z], axis=1)
+            for name, split in splits.items()
+        }
+
+    if predictor_set == SEX_GALACTOSYLATION_PREDICTOR_SET:
+        interaction = sex_galactosylation_interaction(
+            {name: split.X for name, split in splits.items()},
+            {name: split.Z for name, split in splits.items()},
+        )
+        features = {
+            name: np.concatenate([features[name], interaction[name]], axis=1)
+            for name in features
+        }
+
+    return PreparedFold(splits, features, preprocessor, sample_weights_train)
+
+
+def _fit_and_predict(estimator: Any, prepared: PreparedFold) -> dict[str, np.ndarray]:
+    features, splits = prepared.features, prepared.splits
+    fit_params: dict[str, Any] = {}
+    if prepared.sample_weights_train is not None:
+        fit_params["sample_weight"] = prepared.sample_weights_train
+    if isinstance(estimator, XGBClassifier):
+        # eval_set enables XGBoost early stopping and training-progress monitoring.
+        fit_params["eval_set"] = [
+            (features["train"], splits["train"].y),
+            (features["val_in"], splits["val_in"].y),
+        ]
+        fit_params["verbose"] = False
+    estimator.fit(features["train"], splits["train"].y, **fit_params)
+    return {name: estimator.predict_proba(X) for name, X in features.items()}
+
+
+def fit_pipeline_experiment(
+    prepared: PreparedFold, estimator: Any, seed: int
+) -> dict[str, Any]:
+    """
+    Fit one estimator on a prepared fold and collect its results.
+
+    The estimator is fitted on the training split, with ``val_in`` as
+    XGBoost's early-stopping set, and predicts every split.
 
     Returns
     -------
     dict
-        Complete experiment results including predictions and metadata.
+        See :func:`build_results_dict`.
     """
-    prepared = preprocess_fold_data(preprocessor, data_dict, seed, include_covariates=include_covariates)
-    return fit_pipeline_experiment(prepared, estimator, seed)
+    seed_everything(seed)
+    predictions = _fit_and_predict(estimator, prepared)
+    return build_results_dict(
+        estimator, prepared.preprocessor, prepared.splits, predictions
+    )
 
 
 def make_preprocessors(processors, selected_keys=None, with_scaler=True):
@@ -476,11 +294,12 @@ def make_preprocessors(processors, selected_keys=None, with_scaler=True):
             (name.lower(), processors[name]),
         ]
         if with_scaler:
-            steps.append(('scaler', RobustScaler()))
+            steps.append(("scaler", RobustScaler()))
         prep = Pipeline(steps)
         preprocessors[name] = prep
 
     return preprocessors
+
 
 def make_estimators(parameters, seed, model_keys=None):
     """Instantiate estimators for the configured experiment suite.
@@ -493,7 +312,7 @@ def make_estimators(parameters, seed, model_keys=None):
     seed : int
         Random seed forwarded to estimators.
     model_keys : iterable of str, optional
-        Which estimators to build. Defaults to every recognised model.
+        Which estimators to build. Defaults to every recognized model.
 
     Returns
     -------
@@ -501,10 +320,12 @@ def make_estimators(parameters, seed, model_keys=None):
         Estimators keyed by identifier.
     """
     builders = {
-        'LR': lambda: LogisticRegression(**parameters['LR'], random_state=seed),
+        "LR": lambda: LogisticRegression(**parameters["LR"], random_state=seed),
         # n_jobs=1 overrides any caller value: a reproducibility pin, since
         # threaded BLAS/XGBoost reductions are not bit-identical across thread counts.
-        'XB': lambda: XGBClassifier(**{**parameters['XB'], 'n_jobs': 1}, random_state=seed),
+        "XB": lambda: XGBClassifier(
+            **{**parameters["XB"], "n_jobs": 1}, random_state=seed
+        ),
     }
 
     selected_keys = list(model_keys) if model_keys is not None else list(builders)

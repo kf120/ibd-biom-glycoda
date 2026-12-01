@@ -1,6 +1,7 @@
 """
 @author: Konstantinos Flevaris
 """
+
 import glycowork.glycan_data.stats as glwstats
 import numpy as np
 import pandas as pd
@@ -9,8 +10,13 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.linear_model import Ridge
 from sklearn.preprocessing import StandardScaler
 
+from ibd_biom_glycoda.data.glycan_traits import (
+    TRAIT_BALANCES,
+    trait_balance_frame,
+)
+
 # Cached glycomotif tables keyed by source files and data directory.
-_GLYCOMPARE_EXCEL_CACHE = {}
+_GLYCOMPARE_EXCEL_CACHE: dict[tuple, tuple[pd.DataFrame, pd.DataFrame]] = {}
 
 
 def clear_glycompare_excel_cache():
@@ -25,7 +31,8 @@ def _load_glycompare_excel(abd_fname, annot_fname, data_dir=None):
 
     key = (str(abd_fname), str(annot_fname), str(data_dir))
     if key not in _GLYCOMPARE_EXCEL_CACHE:
-        df_abd = load_dataset_excel(abd_fname, data_dir=data_dir)
+        # The abundance workbook's first, unnamed column holds participant IDs.
+        df_abd = load_dataset_excel(abd_fname, data_dir=data_dir, index_col=0)
         df_annot = load_dataset_excel(annot_fname, data_dir=data_dir)
         _GLYCOMPARE_EXCEL_CACHE[key] = (df_abd, df_annot)
 
@@ -37,10 +44,15 @@ def load_glycompare_data(orig_df, coda_cols, abd_fname, annot_fname, data_dir=No
     """
     Load and process glycomotif data for comparison.
 
+    Glycomotif rows are matched to ``orig_df`` by participant ID, never by row
+    position, so the workbook's row order does not matter.
+
     Parameters
     ----------
     orig_df : pd.DataFrame
-        The original dataframe to process
+        The original dataframe to process, indexed by participant ID. Every
+        participant must appear in the abundance workbook; workbook
+        participants absent from ``orig_df`` are ignored.
     coda_cols : list
         Column names to drop from orig_df
     abd_fname : str
@@ -54,21 +66,40 @@ def load_glycompare_data(orig_df, coda_cols, abd_fname, annot_fname, data_dir=No
     -------
     tuple of pd.DataFrame
         (df_glycompare, X_glycomotif) - Combined dataframe and glycomotif features
+
+    Raises
+    ------
+    ValueError
+        If the abundance workbook repeats a participant ID.
+    KeyError
+        If a participant in ``orig_df`` is missing from the abundance workbook.
     """
     df_abd, df_annot = _load_glycompare_excel(abd_fname, annot_fname, data_dir=data_dir)
 
     df_glycompare = orig_df.copy()
     df_glycompare = df_glycompare.drop(coda_cols, axis=1)
 
-    gm_to_iupac = dict(zip(df_annot['Name'], df_annot['IUPAC']))
+    gm_to_iupac = dict(zip(df_annot["Name"], df_annot["IUPAC"], strict=True))
     df_abd = df_abd.rename(columns=gm_to_iupac)
 
-    X_glycomotif = df_abd.reset_index(drop=True)
-    X_glycomotif.index = df_glycompare.index
+    duplicated = df_abd.index[df_abd.index.duplicated()].unique()
+    if len(duplicated):
+        raise ValueError(
+            f"Glycomotif workbook {abd_fname} repeats participant IDs: {list(duplicated[:5])}"
+        )
+    missing = df_glycompare.index.difference(df_abd.index)
+    if len(missing):
+        raise KeyError(
+            f"{len(missing)} participants are missing from glycomotif workbook "
+            f"{abd_fname}, e.g. {list(missing[:5])}"
+        )
+    X_glycomotif = df_abd.loc[df_glycompare.index]
+    X_glycomotif.index.name = df_glycompare.index.name
 
     df_glycompare = pd.concat([df_glycompare, X_glycomotif], axis=1)
 
     return df_glycompare, X_glycomotif
+
 
 def apply_winsorization(df, col_names, trim_frac=0.05, return_stats=True):
     """
@@ -113,7 +144,7 @@ def apply_winsorization(df, col_names, trim_frac=0.05, return_stats=True):
         wvals = mstats.winsorize(orig, limits=[trim_frac, trim_frac])
         df2.loc[mask, col] = wvals
 
-        n_low  = int((orig < lower_cut).sum())
+        n_low = int((orig < lower_cut).sum())
         n_high = int((orig > upper_cut).sum())
         clip_stats[col] = (n_low, n_high)
 
@@ -124,6 +155,7 @@ def apply_winsorization(df, col_names, trim_frac=0.05, return_stats=True):
         return df2, clip_stats
     return df2
 
+
 def residualize_coda(
     X_trans: pd.DataFrame,
     metadata_df: pd.DataFrame,
@@ -132,7 +164,7 @@ def residualize_coda(
 ) -> pd.DataFrame:
     """
     Remove covariate effects from transformed compositional data using Ridge regression.
-    
+
     Parameters
     ----------
     X_trans : pd.DataFrame
@@ -143,7 +175,7 @@ def residualize_coda(
         List of covariate column names to residualize against.
     alpha : float, default=1.0
         Ridge regression regularization parameter.
-        
+
     Returns
     -------
     pd.DataFrame
@@ -161,6 +193,50 @@ def residualize_coda(
 
     resid = X_trans.values - Y_hat
     return pd.DataFrame(resid, index=X_trans.index, columns=X_trans.columns)
+
+
+def centered_logratios(
+    compositions: pd.DataFrame | np.ndarray, *, double_centered: bool = False
+) -> pd.DataFrame | np.ndarray:
+    """Deterministic centered log-ratios of positive compositions, in natural-log units.
+
+    Unlike :func:`apply_clr_transformation`, which wraps glycowork's log2 CLR
+    and its scale model, this has no random component.
+
+    Parameters
+    ----------
+    compositions : pandas.DataFrame or numpy.ndarray
+        Positive parts, one row per sample.
+    double_centered : bool, default=False
+        Also center each part over samples. The result is the logratio
+        geometry of the samples (Greenacre et al., 2023), the reference
+        configuration for Procrustes and redundancy comparisons.
+
+    Returns
+    -------
+    pandas.DataFrame or numpy.ndarray
+        Same type, shape, index, and columns as ``compositions``.
+
+    Raises
+    ------
+    ValueError
+        If any part is not finite and strictly positive. Zeros are not
+        imputed, because a replacement value would itself be an unvalidated
+        modeling choice.
+    """
+    values = np.asarray(compositions, dtype=float)
+    if not np.isfinite(values).all() or (values <= 0).any():
+        raise ValueError(
+            "Compositions must be finite and strictly positive; zeros are not imputed."
+        )
+    logs = np.log(values)
+    clr = logs - logs.mean(axis=1, keepdims=True)
+    if double_centered:
+        clr = clr - clr.mean(axis=0)
+    if isinstance(compositions, pd.DataFrame):
+        return pd.DataFrame(clr, index=compositions.index, columns=compositions.columns)
+    return clr
+
 
 def apply_clr_transformation(
     df: pd.DataFrame,
@@ -191,17 +267,24 @@ def apply_clr_transformation(
     if group1 is None:
         group1 = df.index
 
-    transformed_transposed = glwstats.clr_transformation(df_transposed, group1, group2, gamma=gamma, custom_scale=custom_scale)
+    transformed_transposed = glwstats.clr_transformation(
+        df_transposed, group1, group2, gamma=gamma, custom_scale=custom_scale
+    )
 
     # Transpose back to original orientation.
     transformed = transformed_transposed.T
     return transformed
 
-'''
+
+"""
 PROCESSORS
-'''
+"""
+
+
 class CLRProcessor(BaseEstimator, TransformerMixin):
-    def __init__(self, gamma=0.1, seed=42):
+    """Transform prediction features with deterministic CLR unless gamma is supplied."""
+
+    def __init__(self, gamma=0.0, seed=42):
         self.gamma = gamma
         self.seed = seed
 
@@ -225,9 +308,45 @@ class CLRProcessor(BaseEstimator, TransformerMixin):
             group2=None,
             gamma=self.gamma,
             custom_scale=None,
-            seed=self.seed
+            seed=self.seed,
         )
         return transformed.values
+
+    def get_feature_names_out(self, input_features=None):
+        return np.array(self.feature_names_out_, dtype=str)
+
+
+class TraitBalanceProcessor(BaseEstimator, TransformerMixin):
+    """Map peak abundances to the trait balances.
+
+    Each output column is one balance from
+    :mod:`ibd_biom_glycoda.data.glycan_traits`, in log2 units. The map
+    learns nothing from data, so fitting on one split and transforming
+    another cannot leak information. Inputs must be a DataFrame with the
+    peak columns, because balances are defined by peak identity.
+    """
+
+    def __init__(self, balances=None):
+        self.balances = balances
+
+    def _balances(self):
+        return tuple(TRAIT_BALANCES if self.balances is None else self.balances)
+
+    def fit(self, X, y=None):
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError(
+                "TraitBalanceProcessor needs a DataFrame with peak columns."
+            )
+        self.feature_names_out_ = [balance.name for balance in self._balances()]
+        return self
+
+    def transform(self, X, y=None):
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError(
+                "TraitBalanceProcessor needs a DataFrame with peak columns."
+            )
+        # Returns a numpy array, like CLRProcessor, for sklearn Pipeline compatibility.
+        return trait_balance_frame(X, self._balances()).to_numpy()
 
     def get_feature_names_out(self, input_features=None):
         return np.array(self.feature_names_out_, dtype=str)
@@ -250,12 +369,12 @@ class GlyCompareProcessor(BaseEstimator, TransformerMixin):
                 self.coda_cols,
                 self.abd_fname,
                 self.annot_fname,
-                data_dir=self.data_dir
+                data_dir=self.data_dir,
             )
         return self
 
     def transform(self, X, y=None):
-        # Relies on X_glycomotif_full's index matching X's.
+        # Both frames are indexed by participant ID.
         X_glycomotif_subset = self.X_glycomotif_full.loc[X.index]
         return X_glycomotif_subset
 

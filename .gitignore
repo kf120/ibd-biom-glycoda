@@ -29,3 +29,12 @@ dist/
 
 # Local verification artifacts
 /snapshots/
+
+# Regenerable analysis outputs, fitted-model caches and reporting-run backups
+/outputs/
+
+# Working figures the analysis notebooks draw for themselves; the submission set is figures/main and figures/supplemental, drawn by notebook 07
+/figures/supplement/
+
+# Data S1-S3 spreadsheets, rebuilt by notebook 07 on every run
+/figures/supplemental/*.xlsx

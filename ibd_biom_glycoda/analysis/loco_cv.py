@@ -1,47 +1,33 @@
-# -*- coding: utf-8 -*-
 """
 @author: Kostis Flevaris
 """
 
 import warnings
-import numpy as np
-import pandas as pd
+from collections import Counter
+from dataclasses import dataclass
+from functools import partial
 
-from collections import defaultdict, Counter
+import numpy as np
 from joblib import Parallel, delayed
-from scipy.stats import t
 from sklearn.base import clone
 from sklearn.model_selection import StratifiedKFold, train_test_split
-from sklearn.utils import Bunch
 from threadpoolctl import threadpool_limits
 
-from ibd_biom_glycoda.utils import seed_everything, get_safe_index
-from ibd_biom_glycoda.data.dataset import (
-    prepare_loco_data,
-    cohort_index_from_onehot,
-    UNKNOWN_COHORT_INDEX,
-)
 from ibd_biom_glycoda.analysis.pipelines import (
+    PARTICIPANT_FIELDS,
+    fit_pipeline_experiment,
     make_estimators,
     preprocess_fold_data,
-    fit_pipeline_experiment,
-    create_demographic_subgroup_names,
+    split_result_keys,
+    validate_predictor_set,
 )
-from ibd_biom_glycoda.evaluation.metrics import (
-    compute_scoring_metrics,
-    aggregate_all_metrics,
-    summarize_scoring_metrics,
-    metric_distance_from_ideal,
-    SUPPORT_KEYS,
-    ESTIMABLE_KEY,
+from ibd_biom_glycoda.data.dataset import (
+    UNKNOWN_COHORT_INDEX,
+    cohort_index_from_onehot,
+    prepare_loco_data,
 )
-from ibd_biom_glycoda.evaluation.subgroup_analysis import (
-    calculate_subgroup_performance,
-    calculate_intersection_performance,
-)
-
-# Splits retained for fold-level and subgroup metrics.
-LOCO_SPLITS = ('train', 'val_in', 'test_in', 'test_out')
+from ibd_biom_glycoda.data.splits import LOCO_SPLITS, SplitData
+from ibd_biom_glycoda.utils import seed_everything
 
 
 def safe_clone(estimator):
@@ -59,16 +45,18 @@ def safe_clone(estimator):
         # that clone() just failed on, which would mask this exception with a second.
         warnings.warn(
             f"safe_clone: clone() failed for a {type(estimator).__name__} instance "
-            f"({exc!r}); reusing the same instance instead of an independent clone."
+            f"({exc!r}); reusing the same instance instead of an independent clone.",
+            stacklevel=2,
         )
         return estimator
+
 
 def create_group_identifiers(V, Z_bin, age_ranges):
     """
     Create group identifiers from cohort and demographic information.
-    
+
     Groups are defined as the cross-product: Cohort x Age_bin x Sex
-    
+
     Parameters
     ----------
     V : array-like, shape (n_samples, n_cohorts)
@@ -77,14 +65,14 @@ def create_group_identifiers(V, Z_bin, age_ranges):
         Binary demographics [Sex, Age_bin]
     age_ranges : list
         Age bin edges (used to determine number of age bins)
-    
+
     Returns
     -------
     groups : ndarray
         Integer group identifiers for each sample
     n_groups : int
         Total number of unique groups
-    
+
     Examples
     --------
     With 3 cohorts, 2 age bins, 2 sexes:
@@ -94,15 +82,9 @@ def create_group_identifiers(V, Z_bin, age_ranges):
     - Group 2: Cohort_0, Age_1, Sex_0
     - ...
     """
-    if hasattr(V, 'values'):
-        V = V.values
-    else:
-        V = np.asarray(V)
+    V = V.values if hasattr(V, "values") else np.asarray(V)
 
-    if hasattr(Z_bin, 'values'):
-        Z_bin = Z_bin.values
-    else:
-        Z_bin = np.asarray(Z_bin)
+    Z_bin = Z_bin.values if hasattr(Z_bin, "values") else np.asarray(Z_bin)
 
     cohort_idx = cohort_index_from_onehot(V)
     if np.any(cohort_idx == UNKNOWN_COHORT_INDEX):
@@ -125,16 +107,17 @@ def create_group_identifiers(V, Z_bin, age_ranges):
     groups = cohort_idx * (n_age_bins * n_sex) + age_bin * n_sex + sex
 
     n_groups = n_cohorts * n_age_bins * n_sex
-    
+
     return groups, n_groups
+
 
 def create_stratification_labels(V, y, Z_bin, age_ranges):
     """
     Create joint stratification labels combining cohort, demographics, and disease.
-    
+
     Ensures stratified splits preserve cohort, age, sex, and disease distributions.
     Uses the same grouping logic as create_group_identifiers() for consistency.
-    
+
     Parameters
     ----------
     V : array-like, shape (n_samples, n_cohorts)
@@ -145,7 +128,7 @@ def create_stratification_labels(V, y, Z_bin, age_ranges):
         Binary demographics [Sex, Age_bin]
     age_ranges : list
         Age bin edges (used to determine number of age bins)
-        
+
     Returns
     -------
     ndarray
@@ -157,112 +140,166 @@ def create_stratification_labels(V, y, Z_bin, age_ranges):
     stratification_labels = demographic_groups * num_classes + y
     return stratification_labels
 
-def print_stratification_profile(stratification_labels, V, y, age_ranges, ohe_cohort, dataset_name="Dataset", verbose=True):
-    """Print sample counts per stratum to diagnose sparse splits."""
-    strata_counts = Counter(stratification_labels)
-    unique_strata = sorted(strata_counts.keys())
 
-    cohort_names = [ohe_cohort.categories_[0][i] for i in range(ohe_cohort.categories_[0].shape[0])]
-    n_cohorts = V.shape[1]
-    n_age_bins = len(age_ranges) - 1
-    n_sexes = 2
-    n_classes = len(np.unique(y))
-    total_possible_strata = n_cohorts * n_age_bins * n_sexes * n_classes
+def _disease_age_sex_labels(y, Z_bin):
+    """Joint disease-age-sex labels, dropping cohort from :func:`create_stratification_labels`."""
+    age_bin, sex = extract_age_sex_from_Z(Z_bin)
+    age_sex_group = assign_age_sex_strata(age_bin, sex)
+    y = np.asarray(y).astype(int).ravel()
+    num_classes = len(np.unique(y))
+    return age_sex_group * num_classes + y
 
-    print(f"\n{'='*70}")
-    print(f"STRATIFICATION PROFILE: {dataset_name}")
-    print(f"{'='*70}")
-    summary_line = (
-        f"Total samples: {len(stratification_labels)} | "
-        f"Unique strata: {len(unique_strata)} / {total_possible_strata} possible | "
-        f"Min count per stratum: {min(strata_counts.values()) if strata_counts else 0} | "
-        f"Max count per stratum: {max(strata_counts.values()) if strata_counts else 0}"
-    )
-    print(summary_line)
-    print(f"{'-'*70}")
 
-    if verbose:
-        for stratum_id in unique_strata:
-            count = strata_counts[stratum_id]
-            disease_idx = stratum_id % n_classes
-            tmp = stratum_id // n_classes
-            sex_idx = tmp % n_sexes
-            tmp //= n_sexes
-            age_idx = tmp % n_age_bins
-            cohort_idx = tmp // n_age_bins
+def _disease_cohort_labels(V, y):
+    """Joint disease-cohort labels, dropping age and sex from :func:`create_stratification_labels`."""
+    cohort_idx = cohort_index_from_onehot(V)
+    y = np.asarray(y).astype(int).ravel()
+    num_classes = len(np.unique(y))
+    return cohort_idx * num_classes + y
 
-            print(
-                f"Stratum {stratum_id:3d} | Cohort={cohort_names[cohort_idx]:>10} | "
-                f"AgeBin={age_ranges[age_idx]}-{age_ranges[age_idx+1]} | Sex={sex_idx} | "
-                f"Disease={disease_idx} | Count={count:4d}"
+
+# Deterministic fallback order for select_stratification_labels(), per the
+# analysis plan's P0.3: prefer the richest stratification and only relax it
+# when a stratum is too small for the requested number of folds.
+STRATIFICATION_FALLBACK_ORDER = (
+    "joint",
+    "disease_age_sex",
+    "disease_cohort",
+    "disease_only",
+)
+
+
+def select_stratification_labels(V, y, Z_bin, age_ranges, n_folds):
+    """Choose the richest feasible stratification for an ``n_folds``-way split.
+
+    ``StratifiedKFold`` requires every distinct label value to have at least
+    ``n_folds`` members. Joint cohort-age-sex-disease strata are the most
+    informative choice but are also the most likely to violate that
+    requirement, since the data include disease-age-sex-cohort cells with
+    single-digit counts. Rather than let ``StratifiedKFold`` raise or, worse,
+    silently proceed on labels that do not carry the intended meaning, this
+    checks each level in :data:`STRATIFICATION_FALLBACK_ORDER` in order and
+    returns the first one where every stratum meets the ``n_folds`` floor.
+
+    Parameters
+    ----------
+    V : array-like, shape (n_samples, n_cohorts)
+        One-hot encoded cohort indicators.
+    y : array-like, shape (n_samples,)
+        Disease labels.
+    Z_bin : array-like, shape (n_samples, 2)
+        Binary demographics [Sex, Age_bin].
+    age_ranges : list
+        Age bin edges.
+    n_folds : int
+        Number of folds the resulting labels must support.
+
+    Returns
+    -------
+    labels : ndarray
+        The selected stratification labels, one per sample.
+    info : dict
+        ``level`` (the selected entry from ``STRATIFICATION_FALLBACK_ORDER``),
+        ``n_strata``, ``min_cell_count``, ``fallback_reason`` (``None`` when
+        ``level == 'joint'``, otherwise a human-readable explanation of every
+        richer level that was rejected and why), and ``attempts`` (a list of
+        per-level diagnostics, in order, including levels never reached).
+
+    Raises
+    ------
+    ValueError
+        If even disease-only labels have a stratum smaller than ``n_folds``.
+        Reducing ``n_folds`` or revisiting class balance is required in that
+        case; no fallback is safe to attempt below disease-only.
+    """
+    y = np.asarray(y).astype(int).ravel()
+    candidates = {
+        "joint": create_stratification_labels(V, y, Z_bin, age_ranges),
+        "disease_age_sex": _disease_age_sex_labels(y, Z_bin),
+        "disease_cohort": _disease_cohort_labels(V, y),
+        "disease_only": y,
+    }
+
+    attempts = []
+    for level in STRATIFICATION_FALLBACK_ORDER:
+        labels = candidates[level]
+        counts = Counter(labels.tolist())
+        min_cell_count = min(counts.values())
+        feasible = min_cell_count >= n_folds
+        attempts.append(
+            {
+                "level": level,
+                "n_strata": len(counts),
+                "min_cell_count": min_cell_count,
+                "feasible": feasible,
+            }
+        )
+        if feasible:
+            rejected = attempts[:-1]
+            fallback_reason = (
+                None
+                if not rejected
+                else (
+                    f"selected '{level}' after rejecting "
+                    + "; ".join(
+                        f"'{a['level']}' (smallest stratum had {a['min_cell_count']} "
+                        f"member(s), below n_folds={n_folds})"
+                        for a in rejected
+                    )
+                )
             )
+            return labels, {
+                "level": level,
+                "n_strata": len(counts),
+                "min_cell_count": min_cell_count,
+                "fallback_reason": fallback_reason,
+                "attempts": attempts,
+            }
 
-    print(f"{'='*70}\n")
+    raise ValueError(
+        f"No stratification level supports n_folds={n_folds}: even disease-only "
+        f"labels have a class with only {attempts[-1]['min_cell_count']} member(s). "
+        "Reduce n_folds or address the class imbalance before splitting."
+    )
 
-    # Minimum folds equals minimum count across strata (avoid zero counts per fold)
-    min_stratum_count = min(strata_counts.values()) if strata_counts else 0
-    return strata_counts, min_stratum_count
 
-def split_train_validation(X, y, Z, Z_bin, V, test_size=0.1, stratify_by=None, random_state=42):
+def split_train_validation(
+    split: SplitData,
+    test_size: float = 0.1,
+    stratify_by: np.ndarray | None = None,
+    random_state: int = 42,
+) -> tuple[SplitData, SplitData]:
     """
     Split fold data into train and validation partitions.
 
     Parameters
     ----------
-    X : array-like
-        Feature matrix.
-    y : array-like
-        Target labels.
-    Z : array-like
-        Continuous covariates.
-    Z_bin : array-like
-        Binary covariates.
-    V : array-like
-        Cohort indicators.
+    split : SplitData
+        The fold's training data.
     test_size : float, default=0.1
         Validation split proportion.
     stratify_by : array-like, optional
-        Labels used for stratification.
+        Labels used for stratification; defaults to ``split.y``.
     random_state : int, default=42
         Random seed for reproducibility.
 
     Returns
     -------
-    dict
-        Mapping with ``train`` and ``val`` entries.
+    train, validation : SplitData
     """
-    stratify = stratify_by if stratify_by is not None else y
-
-    X_train, X_val, y_train, y_val, Z_train, Z_val, Z_bin_train, Z_bin_val, V_train, V_val = train_test_split(
-        X, y, Z, Z_bin, V,
+    stratify = stratify_by if stratify_by is not None else split.y
+    train_positions, val_positions = train_test_split(
+        np.arange(len(split)),
         test_size=test_size,
         random_state=random_state,
-        stratify=stratify
+        stratify=stratify,
     )
+    return split.take(train_positions), split.take(val_positions)
 
-    return {
-        'train': {
-            'X': X_train,
-            'y': y_train,
-            'Z': Z_train,
-            'Z_bin': Z_bin_train,
-            'V': V_train
-        },
-        'val': {
-            'X': X_val,
-            'y': y_val,
-            'Z': Z_val,
-            'Z_bin': Z_bin_val,
-            'V': V_val
-        }
-    }
 
 def extract_age_sex_from_Z(Z_bin):
     """Return age-bin and sex arrays from compact demographic encoding."""
-    if hasattr(Z_bin, 'values'):
-        Z_bin = Z_bin.values
-    else:
-        Z_bin = np.asarray(Z_bin)
+    Z_bin = Z_bin.values if hasattr(Z_bin, "values") else np.asarray(Z_bin)
     sex = Z_bin[:, 0].astype(int)
     age_bin = Z_bin[:, 1].astype(int)
     return age_bin, sex
@@ -279,8 +316,146 @@ def assign_inverse_frequency_weights(strata):
     unique, counts = np.unique(strata, return_counts=True)
     N = len(strata)
     k = len(unique)
-    weight_per_group = {g: (N / k) / n_g for g, n_g in zip(unique, counts)}
+    weight_per_group = {g: (N / k) / n_g for g, n_g in zip(unique, counts, strict=True)}
     return np.array([weight_per_group[g] for g in strata])
+
+
+def assign_sqrt_inverse_frequency_weights(strata):
+    """Compute square-root inverse-frequency weights, a milder alternative to
+    :func:`assign_inverse_frequency_weights`.
+
+    Each stratum's raw weight is ``1 / sqrt(n_g)`` rather than ``1 / n_g``, so
+    a ten-person stratum still receives less total weight than a
+    two-hundred-person one, but not as little as full inverse weighting would
+    give it -- the analog of SubpopBench's ``SqrtReWeight``. Weights are
+    normalized to sum to ``N``, the same convention used by
+    :func:`assign_inverse_frequency_weights`, so the two are directly
+    comparable and both leave total loss mass unchanged.
+    """
+    strata = np.asarray(strata)
+    unique, counts = np.unique(strata, return_counts=True)
+    N = len(strata)
+    raw_weight_per_group = {
+        g: 1.0 / np.sqrt(n_g) for g, n_g in zip(unique, counts, strict=True)
+    }
+    raw_weights = np.array([raw_weight_per_group[g] for g in strata])
+    return raw_weights * (N / raw_weights.sum())
+
+
+def assign_power_inverse_frequency_weights(strata, alpha, outcomes=None):
+    """Compute ``n_cell ** -alpha`` weights, normalized globally or per outcome.
+
+    A cell is a stratum, or an (outcome, stratum) pair when ``outcomes`` is
+    given. Without ``outcomes`` the weights sum to ``N``, so ``alpha=1`` and
+    ``alpha=0.5`` reproduce :func:`assign_inverse_frequency_weights` and
+    :func:`assign_sqrt_inverse_frequency_weights`. With ``outcomes`` each
+    outcome's weights sum to its own count ``n_y``,
+
+        w_i = n_y * u_i / sum_{j: y_j = y} u_j,    u_i = n_cell(i) ** -alpha,
+
+    so the weighted case fraction equals the observed one while cells are
+    rebalanced within each outcome: at ``alpha=1`` every observed cell of an
+    outcome has the same total, at ``alpha=0.5`` totals are proportional to
+    the square roots of the cell counts. ``alpha=0`` returns unit weights.
+    Absent cells stay absent; nothing is imputed.
+
+    Raises
+    ------
+    ValueError
+        If ``alpha`` is negative or not finite, ``strata`` is empty or not
+        one-dimensional, or ``outcomes`` is misaligned, not binary 0/1, or
+        lacks one of the two classes.
+    """
+    alpha = float(alpha)
+    if not np.isfinite(alpha) or alpha < 0:
+        raise ValueError(f"alpha must be finite and non-negative, got {alpha}.")
+    strata = np.asarray(strata)
+    if strata.ndim != 1 or strata.size == 0:
+        raise ValueError("strata must be a non-empty one-dimensional array.")
+
+    if outcomes is None:
+        cells = strata
+        normalizing_groups = np.zeros(len(strata), dtype=int)
+    else:
+        outcomes = np.asarray(outcomes).ravel()
+        if outcomes.shape != strata.shape:
+            raise ValueError(
+                f"outcomes has {outcomes.size} values but strata has {strata.size}."
+            )
+        if not np.isin(outcomes, (0, 1)).all():
+            raise ValueError("outcomes must be encoded as 0 and 1.")
+        if np.unique(outcomes).size != 2:
+            raise ValueError("Outcome-preserving weights need both outcome classes.")
+        _, cells = np.unique(
+            np.column_stack([outcomes, strata]), axis=0, return_inverse=True
+        )
+        cells = cells.ravel()
+        normalizing_groups = outcomes.astype(int)
+
+    _, cell_index, cell_counts = np.unique(
+        cells, return_inverse=True, return_counts=True
+    )
+    raw = cell_counts[cell_index.ravel()].astype(float) ** -alpha
+    weights = np.empty_like(raw)
+    for group in np.unique(normalizing_groups):
+        mask = normalizing_groups == group
+        weights[mask] = raw[mask] * (mask.sum() / raw[mask].sum())
+    return weights
+
+
+OUTCOME_PRESERVING_SCHEMES = {
+    "inverse_outcome_preserved": 1.0,
+    "sqrt_inverse_outcome_preserved": 0.5,
+}
+"""Schemes normalized within each outcome, mapped to their exponent ``alpha``."""
+
+WEIGHT_SCHEMES = {
+    "inverse": assign_inverse_frequency_weights,
+    "sqrt_inverse": assign_sqrt_inverse_frequency_weights,
+    **{
+        scheme: partial(assign_power_inverse_frequency_weights, alpha=alpha)
+        for scheme, alpha in OUTCOME_PRESERVING_SCHEMES.items()
+    },
+}
+
+WEIGHT_STRATEGIES = {
+    "none": None,
+    "disease_age_sex_equalized": "inverse",
+    "disease_age_sex_sqrt": "sqrt_inverse",
+    "disease_age_sex_equalized_outcome_preserved": "inverse_outcome_preserved",
+    "disease_age_sex_sqrt_outcome_preserved": "sqrt_inverse_outcome_preserved",
+}
+"""Training-loss weighting strategies, keyed by their ``weight_strategy``
+assessment label and mapped to a ``WEIGHT_SCHEMES`` entry. Every weighted
+strategy stratifies on disease, age group, and sex; ``'none'`` is the
+unweighted fit, which targets the observed development population. The
+``_outcome_preserved`` strategies rebalance demographic cells within each
+outcome while keeping the observed case and control loss totals."""
+
+WEIGHT_NORMALIZATION = {
+    strategy: (
+        None
+        if scheme is None
+        else "within_outcome"
+        if scheme in OUTCOME_PRESERVING_SCHEMES
+        else "global"
+    )
+    for strategy, scheme in WEIGHT_STRATEGIES.items()
+}
+"""How each strategy's weights are normalized: ``'global'`` (sum to the
+training size), ``'within_outcome'`` (sum to each outcome's count), or
+``None`` for the unweighted fit."""
+
+WEIGHT_STRATA_COMPONENTS = ("age_sex", "label")
+
+
+def validate_weight_strategy(weight_strategy):
+    """Raise ``ValueError`` unless ``weight_strategy`` is in ``WEIGHT_STRATEGIES``."""
+    if weight_strategy not in WEIGHT_STRATEGIES:
+        raise ValueError(
+            f"Unsupported weight_strategy {weight_strategy!r}; "
+            f"choose from {sorted(WEIGHT_STRATEGIES)}."
+        )
 
 
 def build_weight_strata(Z_bin, y=None, components=None):
@@ -330,7 +505,7 @@ def build_weight_strata(Z_bin, y=None, components=None):
         component_bases.append(base)
 
     strata = component_arrays[0]
-    for values, base in zip(component_arrays[1:], component_bases[1:]):
+    for values, base in zip(component_arrays[1:], component_bases[1:], strict=True):
         if base == 0:
             continue
         strata = strata * base + values
@@ -338,14 +513,14 @@ def build_weight_strata(Z_bin, y=None, components=None):
     return strata
 
 
-def compute_sample_weights(Z_bin, y=None, components=None):
+def compute_sample_weights(Z_bin, y=None, components=None, scheme="inverse"):
     """
     Compute sample weights based on age-sex strata.
-    
+
     Works with compact Z_bin format (n_samples, 2) where:
     - Column 0: Sex (0 or 1)
     - Column 1: Age bin (0, 1, 2, ...)
-    
+
     Parameters
     ----------
     Z_bin : array-like, shape (n_samples, 2)
@@ -354,16 +529,131 @@ def compute_sample_weights(Z_bin, y=None, components=None):
         Label vector. Required when including the "label" component.
     components : sequence of str, optional
         Weighting components to include (default: ("age_sex",)).
-    
+    scheme : str, optional
+        A ``WEIGHT_SCHEMES`` key. ``'inverse'`` (default, unchanged behavior)
+        fully equalizes total weight mass across strata. ``'sqrt_inverse'``
+        is the milder alternative: it reduces imbalance without letting the
+        smallest strata dominate the loss as strongly. The
+        ``OUTCOME_PRESERVING_SCHEMES`` apply the same exponents but normalize
+        within each outcome of ``y`` (see
+        :func:`assign_power_inverse_frequency_weights`).
+
     Returns
     -------
     weights : numpy array
         Sample weights for each sample
-    """
-    strata = build_weight_strata(Z_bin, y=y, components=components)
-    return assign_inverse_frequency_weights(strata)
 
-def prepare_loco_data_outer(df_sub, coda_cols, loco_cohort, seed):
+    Raises
+    ------
+    ValueError
+        If ``scheme`` is not one of ``WEIGHT_SCHEMES``, or an
+        outcome-preserving scheme is requested without ``y``.
+    """
+    if scheme not in WEIGHT_SCHEMES:
+        raise ValueError(
+            f"Unsupported weighting scheme '{scheme}'; choose from {sorted(WEIGHT_SCHEMES)}."
+        )
+    strata = build_weight_strata(Z_bin, y=y, components=components)
+    if scheme in OUTCOME_PRESERVING_SCHEMES:
+        if y is None:
+            raise ValueError(f"Weighting scheme '{scheme}' requires y.")
+        return WEIGHT_SCHEMES[scheme](strata, outcomes=y)
+    return WEIGHT_SCHEMES[scheme](strata)
+
+
+def compute_effective_sample_size(weights):
+    """Return Kish's effective sample size for a weight vector.
+
+    ``ESS = (sum(w))^2 / sum(w^2)``. Equals the sample count when every
+    weight is equal, and shrinks as weights become more unequal -- the
+    sample size an unweighted fit would need to match the precision of the
+    weighted one.
+
+    Raises
+    ------
+    ValueError
+        If ``weights`` is empty or every weight is zero.
+    """
+    weights = np.asarray(weights, dtype=float)
+    if weights.size == 0:
+        raise ValueError("compute_effective_sample_size: weights is empty.")
+    sum_sq = float(np.sum(weights**2))
+    if sum_sq <= 0:
+        raise ValueError(
+            "compute_effective_sample_size: sum of squared weights is zero."
+        )
+    return float(np.sum(weights)) ** 2 / sum_sq
+
+
+def summarize_weight_distribution(weights, group_labels=None):
+    """Summarize a fitted weight vector for reporting alongside a weighted fit.
+
+    Parameters
+    ----------
+    weights : array-like
+        Sample weights, one per participant.
+    group_labels : array-like, optional
+        Group identifier per participant (for example a disease-age-sex
+        stratum, or the outcome class). When provided, the total weight mass
+        contributed by each group -- its effective weighted total -- is
+        returned alongside its observed (unweighted) count, so a reader can
+        see the population each fitted loss function actually represents.
+
+    Returns
+    -------
+    dict
+        ``ess`` (:func:`compute_effective_sample_size`), ``weight_min``,
+        ``weight_max``, and, when ``group_labels`` is given,
+        ``effective_totals``: a dict mapping each group to
+        ``{'n_observed', 'weighted_total'}``.
+    """
+    weights = np.asarray(weights, dtype=float)
+    summary = {
+        "ess": compute_effective_sample_size(weights),
+        "weight_min": float(weights.min()),
+        "weight_max": float(weights.max()),
+    }
+
+    if group_labels is not None:
+        group_labels = np.asarray(group_labels)
+        effective_totals = {}
+        for group in np.unique(group_labels):
+            mask = group_labels == group
+            group_key = group.item() if isinstance(group, np.ndarray) else group
+            effective_totals[group_key] = {
+                "n_observed": int(mask.sum()),
+                "weighted_total": float(weights[mask].sum()),
+            }
+        summary["effective_totals"] = effective_totals
+
+    return summary
+
+
+@dataclass(frozen=True)
+class LocoOuterData:
+    """Development and held-out data for one held-out cohort and seed."""
+
+    seed: int
+    loco_cohort: str
+    train: SplitData
+    test_out: SplitData
+    age_ranges: list
+    cohort_locations: list
+
+
+def _loco_split(arrays, metadata, suffix):
+    X, Z, Z_bin, y, V = arrays
+    return SplitData(
+        X=X,
+        Z=Z,
+        Z_bin=Z_bin,
+        y=y,
+        V=V,
+        **{field: metadata[f"{field}_{suffix}"] for field in PARTICIPANT_FIELDS},
+    )
+
+
+def prepare_loco_data_outer(df_sub, coda_cols, loco_cohort, seed) -> LocoOuterData:
     """Prepare outer-loop datasets for a LOCO run.
 
     Parameters
@@ -376,195 +666,147 @@ def prepare_loco_data_outer(df_sub, coda_cols, loco_cohort, seed):
         Cohort held out for testing.
     seed : int
         Random seed for reproducibility.
-
-    Returns
-    -------
-    Bunch
-        Container with train and test splits plus metadata.
     """
     seed_everything(seed)
-    
+
     train_data, test_data, metadata = prepare_loco_data(
         df=df_sub,
         coda_cols=coda_cols,
         loco_test_cohort=loco_cohort,
         random_state=seed,
-        print_set_sizes=False
+        print_set_sizes=False,
     )
-    
-    (X_train, Z_train, Z_train_bin, y_train, V_train) = train_data
-    (X_test_out, Z_test_out, Z_test_out_bin, y_test_out, V_test_out) = test_data
-
-    joint_labels_train = create_stratification_labels(V_train, y_train, Z_train_bin, metadata['age_ranges'])
-
-    _, min_nfolds = print_stratification_profile(
-        stratification_labels=joint_labels_train,
-        V=V_train,
-        y=y_train,
-        age_ranges=metadata['age_ranges'],
-        ohe_cohort=metadata['ohe_cohort'],
-        dataset_name=f"Training Set (LOCO={loco_cohort}, seed={seed})",
-        verbose=False
-    )
-    
-    base = Bunch(
+    return LocoOuterData(
         seed=seed,
         loco_cohort=loco_cohort,
-        X_train=X_train, y_train=y_train, Z_train=Z_train,
-        Z_train_bin=Z_train_bin, V_train=V_train,
-        X_test_out=X_test_out, y_test_out=y_test_out,
-        Z_test_out=Z_test_out, Z_test_out_bin=Z_test_out_bin,
-        V_test_out=V_test_out,
-        age_ranges=metadata['age_ranges'],
-        cohort_locations=metadata['cohort_locations'],
-        ohe_cohort=metadata['ohe_cohort'],
-        scaler=metadata['scaler_Z'],
-        gp_cols=metadata['coda_cols'],
-        joint_labels_train=joint_labels_train,
-        min_nfolds=min_nfolds
+        train=_loco_split(train_data, metadata, "train"),
+        test_out=_loco_split(test_data, metadata, "test"),
+        age_ranges=metadata["age_ranges"],
+        cohort_locations=metadata["cohort_locations"],
     )
-    
-    return base
+
+
+@dataclass(frozen=True)
+class FoldData:
+    """Splits and training weights for one inner fold.
+
+    ``splits`` holds the :data:`LOCO_SPLITS`: the fold's training and
+    validation portions, its out-of-fold participants (``test_in``), and the
+    held-out cohort (``test_out``). ``weight_summary`` describes the training
+    weights (all ones when unweighted) by outcome, age group, and sex.
+    """
+
+    splits: dict[str, SplitData]
+    sample_weights_train: np.ndarray | None
+    weight_summary: dict
+    validation_stratification_level: str
+    validation_stratification_fallback_reason: str | None
 
 
 def prepare_loco_data_inner(
-    outer,
+    outer: LocoOuterData,
     train_idx,
     val_idx,
-    fold_idx,
-    use_full_stratification_inner_cv=True,
-    use_sample_weights=True,
-    val_size_inner=0.10
-):
+    fold_idx: int,
+    use_full_stratification_inner_cv: bool = True,
+    weight_strategy: str = "none",
+    val_size_inner: float = 0.10,
+) -> FoldData:
     """Assemble fold-specific data for the inner cross-validation loop.
 
     Parameters
     ----------
-    outer : Bunch
+    outer : LocoOuterData
         Output of ``prepare_loco_data_outer``.
-    train_idx : array-like
-        Indices for the fold training portion.
-    val_idx : array-like
-        Indices for the fold validation portion.
+    train_idx, val_idx : array-like
+        Positions in ``outer.train`` of the fold's training portion and of
+        its out-of-fold participants.
     fold_idx : int
         Fold counter used for seeding.
-    use_sample_weights : bool, default=True
-        Whether to compute age-sex sample weights.
+    use_full_stratification_inner_cv : bool, default=True
+        Stratify the validation split by the richest feasible joint labels
+        (see :func:`select_stratification_labels`) rather than disease alone.
+    weight_strategy : str, default='none'
+        A ``WEIGHT_STRATEGIES`` key. Weights are computed from the final
+        training portion only.
     val_size_inner : float, default=0.10
         Validation split proportion for the inner CV fold.
 
-    Returns
-    -------
-    dict
-        Dictionary containing all fold splits and metadata.
+    Raises
+    ------
+    ValueError
+        If ``weight_strategy`` is not in ``WEIGHT_STRATEGIES``.
     """
-    
-    X_all = outer.X_train
-    y_all = outer.y_train
-    Z_all = outer.Z_train
-    Z_bin_all = outer.Z_train_bin
-    V_all = outer.V_train
-    joint_labels_all = outer.joint_labels_train
+    validate_weight_strategy(weight_strategy)
 
-    X_fold_train = get_safe_index(X_all, train_idx)
-    X_fold_test_in   = get_safe_index(X_all, val_idx)
-    y_fold_train = get_safe_index(y_all, train_idx)
-    y_fold_test_in   = get_safe_index(y_all, val_idx)
-    Z_fold_train = get_safe_index(Z_all, train_idx)
-    Z_fold_test_in   = get_safe_index(Z_all, val_idx)
-    Z_bin_fold_train = get_safe_index(Z_bin_all, train_idx)
-    Z_bin_fold_test_in   = get_safe_index(Z_bin_all, val_idx)
-    V_fold_train = get_safe_index(V_all, train_idx)
-    V_fold_test_in   = get_safe_index(V_all, val_idx)
-    joint_labels_fold_train = get_safe_index(joint_labels_all, train_idx)
+    fold_train = outer.train.take(train_idx)
+    test_in = outer.train.take(val_idx)
 
     if use_full_stratification_inner_cv:
-        stratification_labels = joint_labels_fold_train
+        # A stratified train/validation split needs two members per stratum.
+        # Small diagnostic comparisons can leave a joint cell with one participant, so relax
+        # it with the same deterministic chain as the outer split.
+        stratification_labels, validation_stratification = select_stratification_labels(
+            fold_train.V, fold_train.y, fold_train.Z_bin, outer.age_ranges, n_folds=2
+        )
     else:
-        stratification_labels = y_fold_train
+        stratification_labels = fold_train.y
+        validation_stratification = {
+            "level": "disease_only",
+            "fallback_reason": "use_full_stratification_inner_cv=False: joint stratification not attempted",
+        }
 
-    splits = split_train_validation(
-        X=X_fold_train,
-        y=y_fold_train,
-        Z=Z_fold_train,
-        Z_bin=Z_bin_fold_train,
-        V=V_fold_train,
+    train, val_in = split_train_validation(
+        fold_train,
         test_size=val_size_inner,
         stratify_by=stratification_labels,
-        random_state=outer.seed + fold_idx
+        random_state=outer.seed + fold_idx,
     )
 
-    X_train_final = splits['train']['X']
-    y_train_final = splits['train']['y']
-    Z_train_final = splits['train']['Z']
-    Z_bin_train_final = splits['train']['Z_bin']
-    V_train_final = splits['train']['V']
-
-    X_val_in = splits['val']['X']
-    y_val_in = splits['val']['y']
-    Z_val_in = splits['val']['Z']
-    Z_bin_val_in = splits['val']['Z_bin']
-    V_val_in = splits['val']['V']
-
-    if use_sample_weights:
-        sample_weights_train = compute_sample_weights(Z_bin_train_final, y=y_train_final, components=("age_sex", "label"))
-    else:
+    weight_scheme = WEIGHT_STRATEGIES[weight_strategy]
+    if weight_scheme is None:
         sample_weights_train = None
-
-    groups_train, n_groups_train = create_group_identifiers(
-        V_train_final, Z_bin_train_final, outer.age_ranges
-    )
+        reported_weights = np.ones(len(train))
+    else:
+        sample_weights_train = compute_sample_weights(
+            train.Z_bin,
+            y=train.y,
+            components=WEIGHT_STRATA_COMPONENTS,
+            scheme=weight_scheme,
+        )
+        reported_weights = sample_weights_train
+    weight_groups = [
+        f"{outcome}|{age_group}|{sex}"
+        for outcome, age_group, sex in zip(
+            np.asarray(train.y).ravel(), train.age_group, train.sex, strict=True
+        )
+    ]
 
     # No trailing newline: the next print continues this line.
     print(
         f" Fold {fold_idx} sizes | "
-        f"Train: {len(X_train_final)}, "
-        f"Val: {len(X_val_in) if X_val_in is not None else 0}, "
-        f"Test In: {len(X_fold_test_in)}, "
-        f"Test Out: {len(outer.X_test_out)}",
+        f"Train: {len(train)}, "
+        f"Val: {len(val_in)}, "
+        f"Test In: {len(test_in)}, "
+        f"Test Out: {len(outer.test_out)}",
         end=" ",
-        flush=True
+        flush=True,
     )
 
-
-    fold_data = {
-        'X_train': X_train_final,
-        'y_train': y_train_final,
-        'Z_train': Z_train_final,
-        'Z_train_bin': Z_bin_train_final,
-        'V_train': V_train_final,
-        'sample_weights_train': sample_weights_train,
-        'groups_train': groups_train,
-
-        'X_val_in': X_val_in,
-        'y_val_in': y_val_in,
-        'Z_val_in': Z_val_in,
-        'Z_val_in_bin': Z_bin_val_in,
-        'V_val_in': V_val_in,
-
-        'X_test_in': X_fold_test_in,
-        'y_test_in': y_fold_test_in,
-        'Z_test_in': Z_fold_test_in,
-        'Z_test_in_bin': Z_bin_fold_test_in,
-        'V_test_in': V_fold_test_in,
-
-        'X_test_out': outer.X_test_out,
-        'y_test_out': outer.y_test_out,
-        'Z_test_out': outer.Z_test_out,
-        'Z_test_out_bin': outer.Z_test_out_bin,
-        'V_test_out': outer.V_test_out,
-
-        'age_ranges': outer.age_ranges,
-        'cohort_locations': outer.cohort_locations,
-        'ohe_cohort': outer.ohe_cohort,
-        'scaler': outer.scaler,
-        'GP_cols': outer.gp_cols,
-
-        'n_groups': n_groups_train,
-        'use_sample_weights': use_sample_weights,
-    }
-
-    return fold_data
+    return FoldData(
+        splits={
+            "train": train,
+            "val_in": val_in,
+            "test_in": test_in,
+            "test_out": outer.test_out,
+        },
+        sample_weights_train=sample_weights_train,
+        weight_summary=summarize_weight_distribution(reported_weights, weight_groups),
+        validation_stratification_level=validation_stratification["level"],
+        validation_stratification_fallback_reason=validation_stratification[
+            "fallback_reason"
+        ],
+    )
 
 
 def aggregate_loco_results_across_folds_per_seed(fold_results):
@@ -579,34 +821,32 @@ def aggregate_loco_results_across_folds_per_seed(fold_results):
     -------
     dict
         Aggregated outputs keyed as in the fold results.
+
+    Raises
+    ------
+    ValueError
+        If a per-participant field cannot be concatenated across folds.
     """
     aggregated = {}
 
-    # Concatenate predictions, fold labels, and subgroup covariates.
-    per_sample_keys = {
-        'train_true', 'train_pred', 'train_fold_id',
-        'val_in_true', 'val_in_pred', 'val_in_fold_id',
-        'test_in_true', 'test_in_pred', 'test_in_fold_id',
-        'test_out_true', 'test_out_pred', 'test_out_fold_id',
-        'Z_train_bin', 'V_train',
-        'Z_val_in_bin', 'V_val_in',
-        'Z_test_in_bin', 'V_test_in',
-        'Z_test_out_bin', 'V_test_out',
-    }
+    per_sample_keys = {key for split in LOCO_SPLITS for key in split_result_keys(split)}
+    per_fold_object_keys = {"model", "processor"}
 
-    per_fold_object_keys = {'model', 'processor'}
-
-    for key in fold_results[0].keys():
+    for key in fold_results[0]:
         if key in per_sample_keys:
-            arrays = [np.asarray(fold_res[key]) for fold_res in fold_results
-                     if fold_res.get(key) is not None]
+            arrays = [
+                np.asarray(fold_res[key])
+                for fold_res in fold_results
+                if fold_res.get(key) is not None
+            ]
 
             if arrays:
                 try:
                     aggregated[key] = np.concatenate(arrays, axis=0)
-                except Exception as e:
-                    print(f"Error concatenating key '{key}': {e}")
-                    raise e
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Cannot concatenate {key!r} across folds: {exc}"
+                    ) from exc
             else:
                 aggregated[key] = None
         elif key in per_fold_object_keys:
@@ -628,9 +868,9 @@ def process_one_loco_run(
     model_parameters,
     n_folds,
     use_full_stratification_inner_cv=True,
-    use_sample_weights=True,
-    include_covariates=True,
-    val_size_inner=0.10
+    weight_strategy="none",
+    predictor_set="gp_demographic",
+    val_size_inner=0.10,
 ):
     """Execute one LOCO experiment for a cohort and seed.
 
@@ -652,75 +892,147 @@ def process_one_loco_run(
         Parameter grids keyed by model identifier.
     n_folds : int
         Number of inner cross-validation folds.
-    use_sample_weights : bool, default=True
-        Whether to use age-sex sample weights.
-    include_covariates : bool, default=True
-        Whether to pass covariates to pipelines.
+    use_full_stratification_inner_cv : bool, default=True
+        Governs both inner splits. When True, the outer fold split (this
+        function's ``StratifiedKFold``) uses the richest feasible joint
+        stratification via :func:`select_stratification_labels`, falling back
+        deterministically when a joint cell is smaller than ``n_folds``; and
+        the fold-training-to-validation split inside
+        :func:`prepare_loco_data_inner` uses the same chain with a floor of
+        two members per stratum. When False, both splits stratify by disease
+        only.
+    weight_strategy : str, default='none'
+        A ``WEIGHT_STRATEGIES`` key for the training loss.
+    predictor_set : {'gp', 'demographic', 'gp_demographic'}, default='gp_demographic'
+        Features passed to the estimators. With ``'demographic'`` the GP
+        ``processor`` is not used, so the result is the same for every
+        processor.
     val_size_inner : float, default=0.10
         Validation split proportion for the inner CV fold.
 
     Returns
     -------
     tuple
-        Cohort name, seed, and aggregated results by model.
+        Cohort name, seed, and aggregated results by model. Each model's
+        result dict also carries ``stratification_level``,
+        ``stratification_fallback_reason``, and
+        ``stratification_min_cell_count``, describing which level this run's
+        outer fold split actually used, ``validation_stratification_levels``,
+        the level each fold's validation split used, ``predictor_set`` and
+        ``weight_strategy``, and ``weight_summaries``, one
+        :func:`summarize_weight_distribution` dict per fold.
+
+    Raises
+    ------
+    ValueError
+        If ``weight_strategy`` or ``predictor_set`` is not recognized.
     """
+    validate_weight_strategy(weight_strategy)
+    validate_predictor_set(predictor_set)
     print(f"  Starting cohort={cohort}, seed={seed}")
 
-    if use_full_stratification_inner_cv:
-        print(f"     Stratified K-Fold ENABLED for inner CV - stratifying by cohort-age-sex-disease")
-    
-    if use_sample_weights:
-        print(f"     Sample weighting ENABLED - balancing age-sex-disease strata")
-    
+    if weight_strategy != "none":
+        print(f"     Sample weighting ENABLED - {weight_strategy}")
+
     outer = prepare_loco_data_outer(
-        df_sub=df,
-        coda_cols=feature_cols,
-        loco_cohort=cohort,
-        seed=seed
+        df_sub=df, coda_cols=feature_cols, loco_cohort=cohort, seed=seed
     )
+
+    if use_full_stratification_inner_cv:
+        outer_stratification_labels, stratification_info = select_stratification_labels(
+            outer.train.V, outer.train.y, outer.train.Z_bin, outer.age_ranges, n_folds
+        )
+    else:
+        outer_stratification_labels = outer.train.y
+        stratification_info = {
+            "level": "disease_only",
+            "n_strata": len(np.unique(outer.train.y)),
+            "min_cell_count": int(
+                min(Counter(np.asarray(outer.train.y).tolist()).values())
+            ),
+            "fallback_reason": "use_full_stratification_inner_cv=False: joint stratification not attempted",
+        }
+
+    if stratification_info["fallback_reason"]:
+        print(f"     Outer inner-CV split: {stratification_info['fallback_reason']}")
+    else:
+        print(
+            f"     Outer inner-CV split stratified by 'joint' (cohort-age-sex-disease): "
+            f"{stratification_info['n_strata']} strata, min cell count "
+            f"{stratification_info['min_cell_count']}"
+        )
 
     skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
     estimators = make_estimators(model_parameters, seed, model_keys=model_keys)
     fold_results = {model_key: [] for model_key in estimators}
+    validation_stratification_levels = []
+    weight_summaries = []
 
     for fold_idx, (train_idx, val_idx) in enumerate(
-            skf.split(outer.X_train, outer.y_train), start=1):
-
+        skf.split(outer.train.X, outer_stratification_labels), start=1
+    ):
         print(f"    - Fold {fold_idx}/{n_folds}")
 
-        fold_data = prepare_loco_data_inner(
-            outer, train_idx, val_idx, fold_idx, 
+        fold = prepare_loco_data_inner(
+            outer,
+            train_idx,
+            val_idx,
+            fold_idx,
             use_full_stratification_inner_cv=use_full_stratification_inner_cv,
-            use_sample_weights=use_sample_weights,
-            val_size_inner=val_size_inner
+            weight_strategy=weight_strategy,
+            val_size_inner=val_size_inner,
         )
-        
+        validation_stratification_levels.append(fold.validation_stratification_level)
+        weight_summaries.append(fold.weight_summary)
+        if fold.validation_stratification_fallback_reason:
+            print(
+                f"(validation split: {fold.validation_stratification_fallback_reason})",
+                end=" ",
+            )
+
         # Share one independently fitted preprocessor across fold estimators.
         prepared = preprocess_fold_data(
-            safe_clone(processor), fold_data, seed, include_covariates=include_covariates
+            safe_clone(processor),
+            fold.splits,
+            seed,
+            predictor_set=predictor_set,
+            sample_weights_train=fold.sample_weights_train,
         )
 
         # Fit an independent estimator for each fold.
         for model_key, estimator in estimators.items():
             result = fit_pipeline_experiment(prepared, safe_clone(estimator), seed)
             # Retain fold membership for fold-averaged metrics.
-            for split in LOCO_SPLITS:
-                n_split = len(result[f'{split}_true'])
-                result[f'{split}_fold_id'] = np.full(n_split, fold_idx, dtype=int)
+            for name, split in fold.splits.items():
+                result[f"{name}_fold_id"] = np.full(len(split), fold_idx, dtype=int)
             fold_results[model_key].append(result)
-    
+
     aggregated = {
-        model_key: aggregate_loco_results_across_folds_per_seed(
-            fold_results[model_key]
-        )
+        model_key: aggregate_loco_results_across_folds_per_seed(fold_results[model_key])
         for model_key in fold_results
     }
 
     for model_key in aggregated:
-        aggregated[model_key]['seed'] = seed
-        aggregated[model_key]['loco_cohort'] = cohort
-    
+        aggregated[model_key]["seed"] = seed
+        aggregated[model_key]["loco_cohort"] = cohort
+        aggregated[model_key]["age_ranges"] = outer.age_ranges
+        aggregated[model_key]["cohort_locations"] = outer.cohort_locations
+        aggregated[model_key]["stratification_level"] = stratification_info["level"]
+        aggregated[model_key]["stratification_fallback_reason"] = stratification_info[
+            "fallback_reason"
+        ]
+        aggregated[model_key]["stratification_min_cell_count"] = stratification_info[
+            "min_cell_count"
+        ]
+        aggregated[model_key]["validation_stratification_levels"] = tuple(
+            validation_stratification_levels
+        )
+        aggregated[model_key]["predictor_set"] = predictor_set
+        aggregated[model_key]["weight_strategy"] = weight_strategy
+        aggregated[model_key]["weight_summaries"] = tuple(weight_summaries)
+
     return cohort, seed, aggregated
+
 
 def validate_loco_config(
     scaled_procs,
@@ -749,11 +1061,11 @@ def validate_loco_config(
     problems = []
 
     for name, values in (
-        ('model_keys', model_keys),
-        ('scaled_procs', processor_names),
-        ('pipeline_keys', pipeline_keys),
-        ('loco_test_cohorts', list(loco_test_cohorts)),
-        ('selected_seeds', list(selected_seeds)),
+        ("model_keys", model_keys),
+        ("scaled_procs", processor_names),
+        ("pipeline_keys", pipeline_keys),
+        ("loco_test_cohorts", list(loco_test_cohorts)),
+        ("selected_seeds", list(selected_seeds)),
     ):
         if not values:
             problems.append(f"{name} is empty.")
@@ -808,31 +1120,19 @@ def run_loco_cv(
     n_jobs=1,
     backend="loky",
     use_full_stratification_inner_cv=True,
-    use_sample_weights=True,
-    include_covariates=True,
+    weight_strategy="none",
+    predictor_set="gp_demographic",
     val_size_inner=0.10,
-    validate=True
+    validate=True,
 ):
     """
     Run LOCO cross-validation across cohorts, seeds, and preprocessors.
 
     The full (preprocessor, cohort, seed) task grid is flattened into a
-    single ``joblib.Parallel`` call, so it scales the same way whether
-    ``n_jobs`` is 1 (a laptop, running sequentially in-process) or however
-    many cores a cluster node/allocation provides -- ``n_jobs`` is the only
-    knob that controls parallelism.
-
-    Each task pins its own BLAS/XGBoost threading to 1 (see
-    ``threadpoolctl`` below and ``make_estimators``'s XGBoost default).
-    This is a reproducibility requirement, not just a performance one:
-    multi-threaded BLAS reductions are not guaranteed bit-identical across
-    thread counts, so without pinning, the same seed could produce subtly
-    different floating-point results depending on ``n_jobs``, machine core
-    count, or unrelated system load -- pinning to 1 thread per task makes
-    each (preprocessor, cohort, seed) result depend only on that seed,
-    regardless of how many tasks run concurrently or on what hardware. To
-    use more cores, raise ``n_jobs`` (one task per core is the natural
-    ceiling); do not rely on per-task multi-threading.
+    single ``joblib.Parallel`` call, scaling from ``n_jobs=1`` (sequential,
+    in-process) up to however many cores are available. Each task pins its
+    own BLAS/XGBoost threading to 1 for bit-identical reproducibility
+    regardless of ``n_jobs`` (see the ``threadpool_limits`` call below).
 
     Parameters
     ----------
@@ -856,18 +1156,16 @@ def run_loco_cv(
         Number of inner cross-validation folds.
     n_jobs : int, default=1
         Number of parallel tasks (preprocessor x cohort x seed) to run.
-        1 runs sequentially in-process; set it to the number of cores
-        available, whether that's a handful on a laptop or many on a
-        cluster node.
+        1 runs sequentially in-process.
     backend : str, default="loky"
-        Joblib backend used when running in parallel. Any joblib-compatible
-        backend works (e.g. a cluster/distributed backend registered via
-        ``joblib.register_parallel_backend``), since only ``n_jobs`` and
-        ``backend`` are threaded through to ``Parallel``.
-    use_sample_weights : bool, default=True
-        Whether to use age-sex sample weights.
-    include_covariates : bool, default=True
-        Whether to pass covariates to the pipelines.
+        Joblib backend used when running in parallel.
+    weight_strategy : str, default='none'
+        A ``WEIGHT_STRATEGIES`` key for the training loss. ``'none'`` is the
+        unweighted fit.
+    predictor_set : {'gp', 'demographic', 'gp_demographic'}, default='gp_demographic'
+        Features passed to the estimators. Splits depend only on the cohort
+        and seed, so runs that differ only in ``predictor_set`` or
+        ``weight_strategy`` share every split and can be compared pairwise.
     val_size_inner : float, default=0.10
         Validation split proportion for the inner CV fold.
     validate : bool, default=True
@@ -877,8 +1175,17 @@ def run_loco_cv(
     Returns
     -------
     dict
-        Aggregated raw outputs and label collections by pipeline key.
+        ``{"raw": {cohort: {pipeline_key: [per-seed result dict, ...]}}}``,
+        with seeds in ``selected_seeds`` order.
+
+    Raises
+    ------
+    ValueError
+        If ``weight_strategy`` or ``predictor_set`` is not recognized, or the
+        configuration fails ``validate_loco_config``.
     """
+    validate_weight_strategy(weight_strategy)
+    validate_predictor_set(predictor_set)
     if validate:
         validate_loco_config(
             scaled_procs=scaled_procs,
@@ -889,18 +1196,12 @@ def run_loco_cv(
             selected_seeds=selected_seeds,
         )
 
-    raw = {
-        cohort: {key: [] for key in pipeline_keys}
-        for cohort in loco_test_cohorts
-    }
-
-    labels = {
-        key: {"train_true": [], "train_pred": [], "val_in_true": [], "val_in_pred": [], "test_in_true": [], "test_in_pred": [], "test_out_true": [], "test_out_pred": []}
-        for key in pipeline_keys
-    }
+    raw = {cohort: {key: [] for key in pipeline_keys} for cohort in loco_test_cohorts}
 
     def _run_one(proc_name, processor, cohort, seed):
-        # Limit native thread pools within each parallel task.
+        # Pin to 1 thread: multi-threaded BLAS reductions aren't bit-identical
+        # across thread counts, so this keeps each seed's result independent
+        # of n_jobs or machine core count.
         with threadpool_limits(limits=1):
             processor_local = safe_clone(processor)
             _, _, aggregated = process_one_loco_run(
@@ -913,9 +1214,9 @@ def run_loco_cv(
                 model_parameters=model_parameters,
                 n_folds=n_folds,
                 use_full_stratification_inner_cv=use_full_stratification_inner_cv,
-                use_sample_weights=use_sample_weights,
-                include_covariates=include_covariates,
-                val_size_inner=val_size_inner
+                weight_strategy=weight_strategy,
+                predictor_set=predictor_set,
+                val_size_inner=val_size_inner,
             )
         return proc_name, cohort, seed, aggregated
 
@@ -939,943 +1240,7 @@ def run_loco_cv(
 
     for proc_name, cohort, seed, aggregated in results:
         for model_key in model_keys:
-            flat_key = f"{model_key}+{proc_name}"
-            collect_loco_results(
-                aggregated[model_key],
-                raw,
-                cohort,
-                flat_key,
-                labels[flat_key]["train_true"],
-                labels[flat_key]["train_pred"],
-                labels[flat_key]["val_in_true"],
-                labels[flat_key]["val_in_pred"],
-                labels[flat_key]["test_in_true"],
-                labels[flat_key]["test_in_pred"],
-                labels[flat_key]["test_out_true"],
-                labels[flat_key]["test_out_pred"],
-            )
+            raw[cohort][f"{model_key}+{proc_name}"].append(aggregated[model_key])
         print(f"  Done preprocessor={proc_name}, cohort={cohort}, seed={seed}")
 
-    return {'raw': raw, 'labels': labels}
-
-def collect_loco_results(exp_results, results_raw, test_cohort, model_key, train_true_list, train_pred_list, val_in_true_list, val_in_pred_list, test_in_true_list, test_in_pred_list, test_out_true_list, test_out_pred_list):
-    '''Collect loco results at the seed & fold level for a given model and cohort'''
-
-    train_true_list.append(exp_results['train_true'])
-    train_pred_list.append(exp_results['train_pred'])
-    val_in_true_list.append(exp_results['val_in_true'])
-    val_in_pred_list.append(exp_results['val_in_pred'])
-    test_in_true_list.append(exp_results['test_in_true'])
-    test_in_pred_list.append(exp_results['test_in_pred'])
-    test_out_true_list.append(exp_results['test_out_true'])
-    test_out_pred_list.append(exp_results['test_out_pred'])
-    results_raw[test_cohort][model_key].append(exp_results)
-
-def _fold_average_metric_dicts(per_fold_dicts):
-    """Combine per-fold results: sum support counts, average scoring metrics.
-
-    Metrics are averaged only over the folds where they could be estimated. That
-    denominator varies between subgroups, so it is reported alongside the values
-    as ``n_folds`` and ``n_folds_estimable`` rather than left implicit: a
-    subgroup estimable in 2 of 5 folds has a mean built from 2 numbers, and
-    those 2 folds are not a random sample of the 5.
-    """
-    if not per_fold_dicts:
-        return {}
-
-    keys = set()
-    for fold_dict in per_fold_dicts:
-        keys.update(fold_dict.keys())
-
-    averaged = {}
-    for key in keys:
-        values = [
-            fold_dict[key] for fold_dict in per_fold_dicts
-            if fold_dict.get(key) is not None and not pd.isna(fold_dict[key])
-        ]
-        if key in SUPPORT_KEYS:
-            averaged[key] = float(np.sum(values)) if values else 0.0
-        elif key == ESTIMABLE_KEY:
-            continue  # replaced by the explicit fold counters below
-        elif values:
-            averaged[key] = float(np.mean(values))
-
-    averaged['n_folds'] = float(len(per_fold_dicts))
-    if ESTIMABLE_KEY in keys:
-        averaged['n_folds_estimable'] = float(sum(
-            1 for fold_dict in per_fold_dicts if fold_dict.get(ESTIMABLE_KEY)
-        ))
-    return averaged
-
-
-def compute_fold_averaged_disease_metrics(y_true, y_pred, fold_id, metrics):
-    """Compute disease-level metrics per fold, then average unweighted across folds."""
-    y_true = np.asarray(y_true)
-    y_pred = np.asarray(y_pred)
-    fold_id = np.asarray(fold_id)
-
-    per_fold = []
-    for fold in np.unique(fold_id):
-        mask = fold_id == fold
-        per_fold.append(compute_scoring_metrics(y_true[mask], y_pred[mask], metrics=metrics))
-    return _fold_average_metric_dicts(per_fold)
-
-
-def _subgroup_labels_for_var(subgroup_var, Z_bin, V):
-    """Return the per-sample group-label array for a non-intersection subgroup variable."""
-    if subgroup_var == 'age':
-        return Z_bin[:, 1]
-    if subgroup_var == 'sex':
-        return Z_bin[:, 0]
-    if subgroup_var == 'location':
-        return cohort_index_from_onehot(V)
-    raise ValueError(f"Unsupported subgroup_var '{subgroup_var}' for label extraction.")
-
-
-def compute_fold_averaged_subgroup_metrics(
-    y_true, y_pred, fold_id, Z_bin, V, subgroup_var, metrics, subgroup_names
-):
-    """Average subgroup metrics across valid fold slices."""
-    y_true = np.asarray(y_true)
-    y_pred = np.asarray(y_pred)
-    fold_id = np.asarray(fold_id)
-    Z_bin = np.asarray(Z_bin)
-    V = np.asarray(V)
-    folds = np.unique(fold_id)
-
-    if subgroup_var == 'age_sex':
-        per_fold_by_group = defaultdict(lambda: defaultdict(list))
-        for fold in folds:
-            mask = fold_id == fold
-            fold_perf = calculate_intersection_performance(
-                y_true[mask], y_pred[mask],
-                Z_bin[mask, 1], Z_bin[mask, 0],
-                age_subgroup_names=subgroup_names['age'],
-                sex_subgroup_names=subgroup_names['sex'],
-                metrics=metrics,
-            )
-            for age_group, sex_dict in fold_perf.items():
-                for sex_group, group_metrics in sex_dict.items():
-                    per_fold_by_group[age_group][sex_group].append(group_metrics)
-
-        return {
-            age_group: {
-                sex_group: _fold_average_metric_dicts(fold_dicts)
-                for sex_group, fold_dicts in sex_dict.items()
-            }
-            for age_group, sex_dict in per_fold_by_group.items()
-        }
-
-    names_by_var = {
-        'age': subgroup_names['age'],
-        'sex': subgroup_names['sex'],
-        'location': subgroup_names['location'],
-    }
-    per_fold_by_group = defaultdict(list)
-    for fold in folds:
-        mask = fold_id == fold
-        labels = _subgroup_labels_for_var(subgroup_var, Z_bin[mask], V[mask])
-        fold_perf = calculate_subgroup_performance(
-            y_true[mask], y_pred[mask], labels,
-            group_name=subgroup_var,
-            subgroup_names=names_by_var.get(subgroup_var),
-            metrics=metrics,
-        )
-        for group, group_metrics in fold_perf.items():
-            per_fold_by_group[group].append(group_metrics)
-
-    return {
-        group: _fold_average_metric_dicts(fold_dicts)
-        for group, fold_dicts in per_fold_by_group.items()
-    }
-
-
-def summarize_loco_results_across_folds_and_seeds(results, variables, all_metrics, set_types, model_keys):
-    """Aggregate per-cohort experimental outputs across seeds.
-
-    Parameters
-    ----------
-    results : dict
-        Raw results grouped by model key.
-    variables : list
-        Variables to analyze (e.g., disease, age_sex).
-    all_metrics : list
-        Names of scoring metrics to compute.
-    set_types : list
-        Dataset partitions to summarise.
-    model_keys : list
-        Model identifiers to aggregate.
-
-    Returns
-    -------
-    tuple
-        DataFrames with overall metrics and subgroup analyses.
-    """
-    
-    # defaultdict avoids explicit initialization at each nesting level.
-    metrics = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
-    subgroup_metrics = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: defaultdict(list))))
-
-    subgroup_vars = [v for v in variables if v != 'disease']
-
-    for model_key in model_keys:
-        for run_index, res in enumerate(results[model_key]):
-            subgroup_names = (
-                create_demographic_subgroup_names(res['age_ranges'], res['cohort_locations'])
-                if subgroup_vars else None
-            )
-
-            for set_type in set_types:
-                y_true = res[f'{set_type}_true']
-                y_pred = res[f'{set_type}_pred']
-                fold_id = res[f'{set_type}_fold_id']
-
-                disease_metrics = compute_fold_averaged_disease_metrics(
-                    y_true, y_pred, fold_id, all_metrics
-                )
-                metrics[model_key][set_type]['disease'].append(disease_metrics)
-
-                if subgroup_vars:
-                    Z_bin = res[f'Z_{set_type}_bin']
-                    V = res[f'V_{set_type}']
-
-                for subgroup_var in subgroup_vars:
-                    subgroup_results = compute_fold_averaged_subgroup_metrics(
-                        y_true, y_pred, fold_id, Z_bin, V, subgroup_var, all_metrics, subgroup_names
-                    )
-                    if subgroup_var == 'age_sex':
-                        for age_group, age_dict in subgroup_results.items():
-                            if age_group not in subgroup_metrics[model_key][set_type][subgroup_var]:
-                                subgroup_metrics[model_key][set_type][subgroup_var][age_group] = {}
-                            for sex_group, group_metrics in age_dict.items():
-                                if sex_group not in subgroup_metrics[model_key][set_type][subgroup_var][age_group]:
-                                    subgroup_metrics[model_key][set_type][subgroup_var][age_group][sex_group] = []
-                                subgroup_metrics[model_key][set_type][subgroup_var][age_group][sex_group].append(group_metrics)
-                    else:
-                        for group, group_metrics in subgroup_results.items():
-                            subgroup_metrics[model_key][set_type][subgroup_var][group].append(group_metrics)
-
-
-    final_results = {}
-    subgroup_analysis_final = {}
-
-    for set_type in set_types:
-        final_results[set_type] = {}
-        subgroup_analysis_final[set_type] = {}
-
-        for var in variables:
-            if var == 'disease':
-                aggregated_disease_results = aggregate_all_metrics(
-                    metrics, model_keys, set_type, var, all_metrics
-                )
-                rows = []
-                for model_key, agg in aggregated_disease_results.items():
-                    row = {'Model': model_key}
-                    for metric, values in agg.items():
-                        row[f"{metric} Mean"] = values['Mean']
-                        row[f"{metric} SEM"] = values['SEM']
-                        row[f"{metric} CI"] = values['CI']
-                    rows.append(row)
-                final_results[set_type][var] = pd.DataFrame(rows)
-
-        for subgroup_var in [v for v in variables if v != 'disease']:
-            subgroup_analysis_final[set_type][subgroup_var] = {}
-            # Groups are keyed off the first model; all models share the same
-            # subgroup structure, so any model's keys would do.
-            ref_model = model_keys[0]
-            if subgroup_var == 'age_sex':
-                for age_group, sex_dict in subgroup_metrics[ref_model][set_type][subgroup_var].items():
-                    subgroup_analysis_final[set_type][subgroup_var][age_group] = {}
-                    for sex_group in sex_dict.keys():
-                        subgroup_analysis_final[set_type][subgroup_var][age_group][sex_group] = {}
-                        for model_key in model_keys:
-                            if age_group in subgroup_metrics[model_key][set_type][subgroup_var]:
-                                if sex_group in subgroup_metrics[model_key][set_type][subgroup_var][age_group]:
-                                    model_group_agg = summarize_scoring_metrics(
-                                        subgroup_metrics[model_key][set_type][subgroup_var][age_group][sex_group]
-                                    )
-                                    if model_key not in subgroup_analysis_final[set_type][subgroup_var][age_group][sex_group]:
-                                        subgroup_analysis_final[set_type][subgroup_var][age_group][sex_group][model_key] = {}
-                                    for metric in all_metrics:
-                                        if metric in model_group_agg:
-                                            subgroup_analysis_final[set_type][subgroup_var][age_group][sex_group][model_key][metric] = {
-                                                'Mean': model_group_agg[metric]['Mean'],
-                                                'SEM': model_group_agg[metric]['SEM'],
-                                                'CI': model_group_agg[metric]['CI']
-                                            }
-                            else:
-                                warnings.warn(
-                                    f"Group '{age_group}-{sex_group}' not found in {model_key} "
-                                    f"for subgroup '{subgroup_var}' in set '{set_type}'."
-                                )
-            else:
-                # Single-level subgroups: age, sex, location.
-                for group in subgroup_metrics[ref_model][set_type][subgroup_var].keys():
-                    subgroup_analysis_final[set_type][subgroup_var][group] = {}
-                    for model_key in model_keys:
-                        if group in subgroup_metrics[model_key][set_type][subgroup_var]:
-                            model_group_agg = summarize_scoring_metrics(
-                                subgroup_metrics[model_key][set_type][subgroup_var][group]
-                            )
-                            subgroup_analysis_final[set_type][subgroup_var][group][model_key] = {}
-                            for metric in all_metrics:
-                                if metric in model_group_agg:
-                                    subgroup_analysis_final[set_type][subgroup_var][group][model_key][metric] = {
-                                        'Mean': model_group_agg[metric]['Mean'],
-                                        'SEM': model_group_agg[metric]['SEM'],
-                                        'CI': model_group_agg[metric]['CI']
-                                    }
-                        else:
-                            warnings.warn(
-                                f"Group '{group}' not found in {model_key} for subgroup "
-                                f"'{subgroup_var}' in set '{set_type}'."
-                            )
-            
-    return final_results, subgroup_analysis_final
-
-def aggregate_loco_results_per_test_cohort(
-    results_loco_raw,
-    loco_test_cohorts,
-    pipeline_keys,
-    vars=None,
-    metrics=None,
-    sets=None,
-):
-    """Summarise LOCO outputs for each test cohort.
-
-    Parameters
-    ----------
-    results_loco_raw : dict
-        Raw LOCO outputs grouped by cohort.
-    loco_test_cohorts : list
-        Cohorts used as held-out test sets.
-    pipeline_keys : list
-        Flattened pipeline identifiers.
-    vars : list, optional
-        Variables to analyse, by default ``['disease', 'age_sex']``.
-    metrics : list, optional
-        Metrics to compute, by default ``['AUROC', 'LogLoss']``.
-    sets : list, optional
-        Dataset partitions to include, by default ``['test_in', 'test_out']``.
-
-    Returns
-    -------
-    tuple
-        Summary tables per cohort and subgroup analyses.
-    """
-    vars = vars or ['disease', 'age_sex']
-    metrics = metrics or ['AUROC', 'LogLoss']
-    sets = sets or ['test_in', 'test_out']
-
-    results_loco_test_cohorts = {cohort: {} for cohort in loco_test_cohorts}
-    subgroup_analyses_loco = {cohort: {} for cohort in loco_test_cohorts}
-
-    for cohort in loco_test_cohorts:
-        print(f"Results for Test Cohort: {cohort}")
-        
-        results_test_cohort, subgroup_analysis = summarize_loco_results_across_folds_and_seeds(
-            results_loco_raw[cohort],
-            vars,
-            metrics,
-            sets,
-            pipeline_keys
-        )
-
-        results_loco_test_cohorts[cohort] = results_test_cohort
-        subgroup_analyses_loco[cohort] = subgroup_analysis
-
-    return results_loco_test_cohorts, subgroup_analyses_loco
-
-def meta_analyze_fixed_effects(weighted_means, weighted_sems):
-    """Compute fixed-effects pooled mean and heterogeneity statistics."""
-    weights_fixed = 1.0 / (weighted_sems ** 2)
-    pooled_mean_fixed = float(np.average(weighted_means, weights=weights_fixed))
-    q = float(np.sum(weights_fixed * ((weighted_means - pooled_mean_fixed) ** 2)))
-    df_q = len(weighted_means) - 1
-
-    if len(weighted_means) >= 2 and q > 0 and df_q > 0:
-        i2_value = max(0.0, ((q - df_q) / q) * 100)
-    elif len(weighted_means) == 1:
-        i2_value = 0.0
-    else:
-        i2_value = 0.0
-
-    return weights_fixed, pooled_mean_fixed, q, df_q, i2_value
-
-def meta_analyze_random_effects(weighted_means, weighted_sems, weights_fixed, q, df_q):
-    """Compute random-effects pooled mean, weights, and naive SEM."""
-    sum_weights = np.sum(weights_fixed)
-    c_denom = sum_weights - (np.sum(weights_fixed ** 2) / sum_weights) if sum_weights > 0 else 0.0
-    if c_denom > 0:
-        tau_squared = max(0.0, (q - df_q) / c_denom)
-    else:
-        tau_squared = 0.0
-
-    weights_random = 1.0 / (weighted_sems ** 2 + tau_squared)
-    pooled_mean = float(np.average(weighted_means, weights=weights_random))
-    sum_random = np.sum(weights_random)
-    pooled_sem_naive = float(np.sqrt(1.0 / sum_random)) if sum_random > 0 else np.nan
-
-    return tau_squared, weights_random, pooled_mean, pooled_sem_naive
-
-def represent_ci(ci_value):
-    """Convert CI representations into numeric tuples."""
-    if isinstance(ci_value, (list, tuple)) and len(ci_value) == 2:
-        try:
-            return float(ci_value[0]), float(ci_value[1])
-        except (TypeError, ValueError):
-            return (np.nan, np.nan)
-    if isinstance(ci_value, str):
-        stripped = ci_value.strip().strip("[]()")
-        parts = [p.strip() for p in stripped.split(',')]
-        if len(parts) == 2:
-            try:
-                return float(parts[0]), float(parts[1])
-            except ValueError:
-                return (np.nan, np.nan)
-    return (np.nan, np.nan)
-
-
-def infer_sem_from_ci(sem_value, ci_value):
-    """Infer SEM from CI if not provided."""
-    if sem_value is not None and not pd.isna(sem_value):
-        return float(sem_value)
-    low, high = represent_ci(ci_value)
-    if not pd.isna(low) and not pd.isna(high):
-        half_width = abs(high - low) / 2
-        if half_width > 0:
-            return half_width / 1.96
-    return np.nan
-
-
-def classify_heterogeneity(i2_value):
-    """Classify heterogeneity level."""
-    if i2_value is None or pd.isna(i2_value):
-        return "Not available"
-    if i2_value >= 75:
-        return "High"
-    if i2_value >= 50:
-        return "Moderate"
-    if i2_value >= 25:
-        return "Low"
-    return "Negligible"
-
-
-def compute_pooled_stats(
-    means,
-    sems,
-    cis,
-    ci_lvl,
-    use_random_effects_threshold=50.0,
-):
-    """Compute pooled statistics using fixed/random-effects meta-analysis."""
-    cleaned = []
-    for mean_val, sem_val, ci_val in zip(means, sems, cis):
-        if mean_val is None or pd.isna(mean_val):
-            continue
-        inferred_sem = infer_sem_from_ci(sem_val, ci_val)
-        cleaned.append((float(mean_val), inferred_sem))
-
-    if not cleaned:
-        return None
-
-    means_arr = np.array([m for m, _ in cleaned], dtype=float)
-    sems_arr = np.array([s for _, s in cleaned], dtype=float)
-    n = len(means_arr)
-
-    between_sd = float(np.std(means_arr, ddof=1)) if n > 1 else 0.0
-    range_min = float(np.min(means_arr))
-    range_max = float(np.max(means_arr))
-
-    valid_weights_mask = (~np.isnan(sems_arr)) & (sems_arr > 0)
-
-    if valid_weights_mask.sum() < 1:
-        pooled_mean = float(np.mean(means_arr))
-        pooled_sem = float(np.std(means_arr, ddof=1) / np.sqrt(n)) if n > 1 else np.nan
-
-        df = max(n - 1, 1)
-        crit = float(t.ppf((1 + ci_lvl) / 2, df)) if n > 1 else 1.96
-        if not pd.isna(pooled_sem):
-            pooled_ci = (
-                pooled_mean - crit * pooled_sem,
-                pooled_mean + crit * pooled_sem
-            )
-        else:
-            pooled_ci = (np.nan, np.nan)
-
-        return {
-            'mean': pooled_mean,
-            'sem': pooled_sem,
-            'ci': pooled_ci,
-            'between_sd': between_sd,
-            'range_min': range_min,
-            'range_max': range_max,
-            'i2': 0.0 if n == 1 else np.nan,
-            'n': n,
-            'label': "Not available",
-            'pooling_method': 'Unweighted',
-            'tau_squared': np.nan,
-            'prediction_interval': (np.nan, np.nan)
-        }
-
-    weighted_means = means_arr[valid_weights_mask]
-    weighted_sems = sems_arr[valid_weights_mask]
-    n_valid = valid_weights_mask.sum()
-
-    weights_fixed, pooled_mean_fixed, q, df_q, i2_value = meta_analyze_fixed_effects(
-        weighted_means,
-        weighted_sems
-    )
-
-    use_random_effects = (i2_value >= use_random_effects_threshold and n_valid >= 3)
-    tau_squared = 0.0
-    pooling_method = 'Fixed-effects'
-    sum_weights_fixed = np.sum(weights_fixed)
-    pooled_sem = float(np.sqrt(1.0 / sum_weights_fixed)) if sum_weights_fixed > 0 else np.nan
-    pooled_mean = float(pooled_mean_fixed)
-
-    if use_random_effects:
-        tau_squared, _, pooled_mean, pooled_sem = meta_analyze_random_effects(
-            weighted_means,
-            weighted_sems,
-            weights_fixed,
-            q,
-            df_q
-        )
-        pooling_method = 'Random-effects'
-
-    df = max(n_valid - 1, 1)
-    crit = float(t.ppf((1 + ci_lvl) / 2, df)) if n_valid > 1 else 1.96
-    if not pd.isna(pooled_sem):
-        pooled_ci = (
-            pooled_mean - crit * pooled_sem,
-            pooled_mean + crit * pooled_sem
-        )
-    else:
-        pooled_ci = (np.nan, np.nan)
-
-    prediction_interval = (np.nan, np.nan)
-
-    if i2_value >= 75:
-        warnings.warn(
-            f"High heterogeneity detected (I^2={i2_value:.1f}%). "
-            f"Using {pooling_method}. "
-            "Interpret pooled estimates with caution - results vary substantially across cohorts."
-        )
-
-    return {
-        'mean': pooled_mean,
-        'sem': pooled_sem,
-        'ci': pooled_ci,
-        'between_sd': between_sd,
-        'range_min': range_min,
-        'range_max': range_max,
-        'i2': i2_value,
-        'n': n,
-        'label': classify_heterogeneity(i2_value),
-        'pooling_method': pooling_method,
-        'ci_method': 'Standard',
-        'tau_squared': tau_squared,
-        'prediction_interval': prediction_interval
-    }
-
-
-def _filter_and_validate_loco_inputs(
-    results_loco_test_cohorts,
-    subgroup_analyses_loco,
-    test_cohorts,
-):
-    """Filter selected cohorts and validate minimum cohort count."""
-    if not results_loco_test_cohorts:
-        raise ValueError("results_loco_test_cohorts is empty; nothing to summarize.")
-
-    if test_cohorts is not None:
-        if isinstance(test_cohorts, str):
-            requested_cohorts = [test_cohorts]
-        else:
-            requested_cohorts = list(test_cohorts)
-        if not requested_cohorts:
-            raise ValueError("test_cohorts is empty; provide at least one cohort name.")
-        missing = [cohort for cohort in requested_cohorts if cohort not in results_loco_test_cohorts]
-        if missing:
-            raise ValueError(
-                "Requested test_cohorts not found in results: " + ", ".join(missing)
-            )
-        selected_cohorts = requested_cohorts
-    else:
-        selected_cohorts = list(results_loco_test_cohorts.keys())
-
-    results_loco_test_cohorts = {
-        cohort: results_loco_test_cohorts[cohort]
-        for cohort in selected_cohorts
-    }
-
-    if subgroup_analyses_loco:
-        subgroup_analyses_loco = {
-            cohort: subgroup_analyses_loco.get(cohort, {})
-            for cohort in selected_cohorts
-            if cohort in subgroup_analyses_loco
-        }
-
-    n_cohorts = len(results_loco_test_cohorts)
-    if n_cohorts < 2:
-        raise ValueError(f"Need at least 2 LOCO rounds for meta-analysis, got {n_cohorts}")
-
-    if n_cohorts < 3:
-        warnings.warn(
-            f"Only {n_cohorts} LOCO rounds available. "
-            "Statistical estimates will be very imprecise."
-        )
-
-    return results_loco_test_cohorts, subgroup_analyses_loco
-
-
-def _infer_loco_summary_defaults(results_loco_test_cohorts, sets, metrics, model_keys):
-    """Infer missing sets, metrics, and model keys from cohort results."""
-    if sets is None:
-        first_cohort = next(iter(results_loco_test_cohorts.values()))
-        sets = list(first_cohort.keys())
-
-    if metrics is None:
-        metrics = []
-        for cohort_data in results_loco_test_cohorts.values():
-            for set_dict in cohort_data.values():
-                disease_df = set_dict.get('disease')
-                if isinstance(disease_df, pd.DataFrame) and not disease_df.empty:
-                    metrics = [col.replace(' Mean', '') for col in disease_df.columns if col.endswith(' Mean')]
-                    break
-            if metrics:
-                break
-        if not metrics:
-            raise ValueError("Unable to infer metrics from results_loco_test_cohorts.")
-
-    if model_keys is None:
-        for cohort_data in results_loco_test_cohorts.values():
-            for set_dict in cohort_data.values():
-                disease_df = set_dict.get('disease')
-                if isinstance(disease_df, pd.DataFrame) and not disease_df.empty:
-                    inferred = disease_df['Model'].tolist()
-                    model_keys = list(dict.fromkeys(inferred))
-                    break
-            if model_keys:
-                break
-        if not model_keys:
-            raise ValueError("Unable to infer model keys from results_loco_test_cohorts.")
-
-    return sets, metrics, model_keys
-
-
-def _compute_worst_cohort(metric, cohort_means):
-    """Return worst-performing cohort name for a metric.
-
-    Ranks by distance from the metric's ideal rather than by raw value, so that
-    a target-valued metric such as the calibration slope is not scored as if
-    smaller were better. Cohorts whose value is NaN are not eligible to be named
-    worst, since a missing estimate is not a poor one.
-    """
-    if not cohort_means:
-        return None
-    scored = [
-        (name, metric_distance_from_ideal(metric, value))
-        for name, value in cohort_means
-    ]
-    scored = [(name, loss) for name, loss in scored if not pd.isna(loss)]
-    if not scored:
-        return None
-    return max(scored, key=lambda x: x[1])[0]
-
-
-def _round_summary_frame(df):
-    """Round summary numeric columns using existing display rules."""
-    if df.empty:
-        return df
-
-    for col in [
-        'Pooled Mean', 'Lower CI', 'Upper CI', 'Pooled SEM',
-        'Between SD', 'Range Min', 'Range Max', 'Tau²',
-        'Prediction Interval Low', 'Prediction Interval High'
-    ]:
-        if col in df:
-            df[col] = pd.to_numeric(df[col], errors='coerce').round(3)
-
-    if 'I2 (%)' in df:
-        df['I2 (%)'] = pd.to_numeric(df['I2 (%)'], errors='coerce').round(1)
-
-    return df
-
-
-def _build_disease_summary(
-    results_loco_test_cohorts,
-    sets,
-    model_keys,
-    metrics,
-    ci_level,
-    use_random_effects_threshold,
-):
-    """Build pooled disease-level summaries across cohorts."""
-    disease_summary = {}
-
-    for set_type in sets:
-        rows = []
-        for model_key in model_keys:
-            for metric in metrics:
-                mean_vals, sem_vals, ci_vals = [], [], []
-                cohort_means = []
-
-                for cohort_name, cohort_data in results_loco_test_cohorts.items():
-                    set_dict = cohort_data.get(set_type, {})
-                    disease_df = set_dict.get('disease')
-                    if not isinstance(disease_df, pd.DataFrame) or disease_df.empty:
-                        continue
-
-                    row = disease_df[disease_df['Model'] == model_key]
-                    if row.empty:
-                        continue
-
-                    row_data = row.iloc[0]
-                    mean_val = row_data.get(f"{metric} Mean")
-                    mean_vals.append(mean_val)
-                    sem_vals.append(row_data.get(f"{metric} SEM"))
-                    ci_vals.append(row_data.get(f"{metric} CI"))
-
-                    if mean_val is not None and not pd.isna(mean_val):
-                        cohort_means.append((cohort_name, mean_val))
-
-                stats = compute_pooled_stats(
-                    mean_vals,
-                    sem_vals,
-                    ci_vals,
-                    ci_level,
-                    use_random_effects_threshold=use_random_effects_threshold,
-                )
-                if stats is None:
-                    continue
-
-                rows.append({
-                    'Model': model_key,
-                    'Metric': metric,
-                    'Pooled Mean': stats['mean'],
-                    'Lower CI': stats['ci'][0],
-                    'Upper CI': stats['ci'][1],
-                    'Pooled SEM': stats['sem'],
-                    'Between SD': stats['between_sd'],
-                    'Range Min': stats['range_min'],
-                    'Range Max': stats['range_max'],
-                    'I2 (%)': stats['i2'],
-                    'Heterogeneity': stats['label'],
-                    'Cohorts': stats['n'],
-                    'Pooling Method': stats['pooling_method'],
-                    'Tau²': stats['tau_squared'],
-                    'Prediction Interval Low': stats['prediction_interval'][0],
-                    'Prediction Interval High': stats['prediction_interval'][1],
-                    'Worst Cohort': _compute_worst_cohort(metric, cohort_means)
-                })
-
-        disease_df_summary = _round_summary_frame(pd.DataFrame(rows))
-        disease_summary[set_type] = disease_df_summary
-
-    return disease_summary
-
-
-def _infer_subgroup_vars(subgroup_analyses_loco, subgroup_vars):
-    """Infer subgroup variable names, excluding disease."""
-    if subgroup_vars is None:
-        try:
-            first_cohort = next(iter(subgroup_analyses_loco.values()))
-        except StopIteration:
-            subgroup_vars = []
-        else:
-            first_set = next(iter(first_cohort.keys())) if first_cohort else None
-            subgroup_vars = list(first_cohort[first_set].keys()) if first_set else []
-
-    return [var for var in subgroup_vars if var != 'disease']
-
-
-def _collect_group_keys_for_subgroup(subgroup_analyses_loco, set_type, subgroup_var):
-    """Collect all subgroup keys present across cohorts for one subgroup var."""
-    group_keys = set()
-    for cohort_data in subgroup_analyses_loco.values():
-        subgroup_dict = cohort_data.get(set_type, {}).get(subgroup_var)
-        if not subgroup_dict:
-            continue
-        if subgroup_var == 'age_sex':
-            for age_group, sex_dict in subgroup_dict.items():
-                for sex_group in sex_dict:
-                    group_keys.add((age_group, sex_group))
-        else:
-            group_keys.update(subgroup_dict.keys())
-    return sorted(group_keys)
-
-
-def _build_subgroup_summary(
-    subgroup_analyses_loco,
-    subgroup_vars,
-    sets,
-    model_keys,
-    metrics,
-    ci_level,
-    use_random_effects_threshold,
-):
-    """Build pooled subgroup summaries across cohorts."""
-    subgroup_summary = {}
-
-    for set_type in sets:
-        subgroup_summary[set_type] = {}
-        for subgroup_var in subgroup_vars:
-            group_rows = {}
-            group_keys = _collect_group_keys_for_subgroup(
-                subgroup_analyses_loco,
-                set_type,
-                subgroup_var,
-            )
-
-            for group_key in group_keys:
-                group_label = (
-                    f"{group_key[0]} | {group_key[1]}" if isinstance(group_key, tuple) else str(group_key)
-                )
-
-                rows = []
-                for model_key in model_keys:
-                    for metric in metrics:
-                        mean_vals, sem_vals, ci_vals = [], [], []
-
-                        for cohort_data in subgroup_analyses_loco.values():
-                            subgroup_dict = cohort_data.get(set_type, {}).get(subgroup_var)
-                            if not subgroup_dict:
-                                continue
-
-                            if isinstance(group_key, tuple):
-                                age_group, sex_group = group_key
-                                model_metrics = subgroup_dict.get(age_group, {}).get(sex_group, {}).get(model_key, {})
-                            else:
-                                model_metrics = subgroup_dict.get(group_key, {}).get(model_key, {})
-
-                            metric_stats = model_metrics.get(metric)
-                            if not metric_stats:
-                                continue
-
-                            mean_vals.append(metric_stats.get('Mean'))
-                            sem_vals.append(metric_stats.get('SEM'))
-                            ci_vals.append(metric_stats.get('CI'))
-
-                        stats = compute_pooled_stats(
-                            mean_vals,
-                            sem_vals,
-                            ci_vals,
-                            ci_level,
-                            use_random_effects_threshold=use_random_effects_threshold,
-                        )
-                        if stats is None:
-                            continue
-
-                        rows.append({
-                            'Group': group_label,
-                            'Model': model_key,
-                            'Metric': metric,
-                            'Pooled Mean': stats['mean'],
-                            'Lower CI': stats['ci'][0],
-                            'Upper CI': stats['ci'][1],
-                            'Pooled SEM': stats['sem'],
-                            'Between SD': stats['between_sd'],
-                            'Range Min': stats['range_min'],
-                            'Range Max': stats['range_max'],
-                            'I2 (%)': stats['i2'],
-                            'Heterogeneity': stats['label'],
-                            'Cohorts': stats['n'],
-                            'Pooling Method': stats['pooling_method'],
-                            'Tau²': stats['tau_squared'],
-                            'Prediction Interval Low': stats['prediction_interval'][0],
-                            'Prediction Interval High': stats['prediction_interval'][1]
-                        })
-
-                subgroup_df = _round_summary_frame(pd.DataFrame(rows))
-                group_rows[group_label] = subgroup_df
-
-            subgroup_summary[set_type][subgroup_var] = group_rows
-
-    return subgroup_summary
-
-def summarize_loco_results_all(
-    results_loco_test_cohorts,
-    subgroup_analyses_loco=None,
-    model_keys=None,
-    sets=None,
-    metrics=None,
-    test_cohorts=None,
-    subgroup_vars=None,
-    ci_level=0.95,
-    use_random_effects_threshold=50.0,
-):
-    """
-    Aggregate LOCO summaries across all cohorts and report heterogeneity.
-    
-    Assumes results_loco_test_cohorts contains one entry per LOCO round,
-    where each entry's Mean/SEM have been computed by averaging over
-    multiple random seeds (technical replicates).
-    
-    Parameters
-    ----------
-    results_loco_test_cohorts : dict
-        Results from each LOCO round (one entry per held-out cohort)
-    subgroup_analyses_loco : dict, optional
-        Subgroup-specific results from each LOCO round
-    model_keys : list, optional
-        List of model identifiers to analyze
-    sets : list, optional
-        List of evaluation sets (e.g., ['test_in', 'test_oos'])
-    metrics : list, optional
-        List of metrics to analyze (e.g., ['AUROC', 'AUPRC'])
-    test_cohorts : list, optional
-        Subset of cohort names to include in the meta-analysis
-    subgroup_vars : list, optional
-        List of subgroup variables to analyze
-    ci_level : float, default=0.95
-        Confidence level for intervals
-    use_random_effects_threshold : float, default=50.0
-        I^2 threshold above which to use random-effects pooling
-
-    Returns
-    -------
-    dict
-        Dictionary with 'disease' and 'subgroups' summaries
-    """
-
-    results_loco_test_cohorts, subgroup_analyses_loco = _filter_and_validate_loco_inputs(
-        results_loco_test_cohorts,
-        subgroup_analyses_loco,
-        test_cohorts,
-    )
-
-    sets, metrics, model_keys = _infer_loco_summary_defaults(
-        results_loco_test_cohorts,
-        sets,
-        metrics,
-        model_keys,
-    )
-
-    disease_summary = _build_disease_summary(
-        results_loco_test_cohorts,
-        sets,
-        model_keys,
-        metrics,
-        ci_level,
-        use_random_effects_threshold,
-    )
-
-    subgroup_summary = {}
-    if subgroup_analyses_loco:
-        subgroup_vars = _infer_subgroup_vars(subgroup_analyses_loco, subgroup_vars)
-        subgroup_summary = _build_subgroup_summary(
-            subgroup_analyses_loco,
-            subgroup_vars,
-            sets,
-            model_keys,
-            metrics,
-            ci_level,
-            use_random_effects_threshold,
-        )
-
-    return {
-        'disease': disease_summary,
-        'subgroups': subgroup_summary
-    }
+    return {"raw": raw}
